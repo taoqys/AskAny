@@ -50,12 +50,7 @@ public partial class MainWindow : Window
     private ModelChoice? _compareChoice;
     private bool _compareMode;
     private bool _applyingCompareMode;
-
-    // 思考开关：与功能项解耦，跨功能共享，状态存配置。
-    private bool _thinkingEnabled;
-
-    // 程序化改动下拉框选中项时，抑制 SelectionChanged 里的保存逻辑。
-    private bool _suppressModelSelection;
+    private readonly System.Diagnostics.Stopwatch _compareStopwatch = new();
 
     private sealed class StreamTarget
     {
@@ -150,10 +145,6 @@ public partial class MainWindow : Window
         {
             app.ApplyHotkeyConfig(_config);
         }
-
-        _thinkingEnabled = _config.ThinkingEnabled;
-        RefreshThinkingChips();
-        UpdateShortcutHint();
     }
 
     public void ShowFromHotkey(string? selectedText = null)
@@ -277,35 +268,12 @@ public partial class MainWindow : Window
             return;
         }
 
-        // 键盘切换模型：Tab 切左边的（主）模型，` 切右边的（对比）模型。
-        // Tab 在输入框里本来只用于移动焦点，这里占用它换取「不用鼠标就能换模型」；
-        // 只在没有修饰键时接管，Ctrl+Tab 之类仍然交还给系统。
-        // Tab / ` 切换模型；按住 Shift 反向。四个键位覆盖「左/右 × 正向/反向」。
-        if (e.Key is Key.Tab or Key.OemTilde or Key.Oem3 &&
-            Keyboard.Modifiers is ModifierKeys.None or ModifierKeys.Shift)
+        // PgUp / PgDn 循环切换来源：不用记数字映射，两个大键盲按也能命中。
+        // 仅在来源条可见（选中检索类功能）时接管，否则交还给列表滚动。
+        if ((e.Key is Key.PageUp or Key.PageDown) &&
+            SourceStrip.Visibility == Visibility.Visible)
         {
-            CycleModelChoice(
-                rightSide: e.Key is Key.OemTilde or Key.Oem3,
-                backwards: Keyboard.Modifiers == ModifierKeys.Shift);
-            e.Handled = true;
-            return;
-        }
-
-        // PgUp / PgDn 切换当前功能对应的那组模式：
-        //   「联网检索」→ 切换检索来源（这是它的主要模式轴）
-        //   其它功能   → 切换思考 OFF/ON
-        // 这样两组都用同一个键位，不会因为功能不同而要记两套键。
-        if (e.Key is Key.PageUp or Key.PageDown)
-        {
-            if (SourceStrip.Visibility == Visibility.Visible)
-            {
-                CycleSearchBackend(e.Key == Key.PageDown ? 1 : -1);
-            }
-            else
-            {
-                CycleThinking();
-            }
-
+            CycleSearchBackend(e.Key == Key.PageDown ? 1 : -1);
             e.Handled = true;
             return;
         }
@@ -697,7 +665,6 @@ public partial class MainWindow : Window
         _lastRequestCancelledByUser = false;
         BusyProgress.Visibility = Visibility.Visible;
         ResponsePanel.Visibility = Visibility.Visible;
-        UpdateModeStripVisibility();
         FunctionList.Visibility = Visibility.Collapsed;
         SetResponsePromptDisplay(prompt, images.Count);
         ResponseModeText.Text = _compareMode
@@ -706,10 +673,12 @@ public partial class MainWindow : Window
         ResponseMetaText.Text = "正在准备…";
         if (_compareMode)
         {
-            PrimaryModelText.Text = $"{provider.Name} · {provider.SelectedModel} · 生成中…";
+            PrimaryModelText.Text = $"{provider.Name} · {provider.SelectedModel}";
+            PrimaryMetaText.Text = "生成中…";
             CompareModelText.Text = _compareChoice is null
                 ? "未选择"
-                : $"{_compareChoice.Provider.Name} · {_compareChoice.Model} · 等待中…";
+                : $"{_compareChoice.Provider.Name} · {_compareChoice.Model}";
+            CompareMetaText.Text = "等待中…";
             ResetStream(_compareStream);
             SetCompareMarkdown("正在生成回答…", null);
         }
@@ -726,7 +695,6 @@ public partial class MainWindow : Window
 
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         SearchPacket? search = null;
-        var searchElapsed = TimeSpan.Zero;
 
         try
         {
@@ -735,19 +703,16 @@ public partial class MainWindow : Window
             if (option.SearchBackend != SearchBackend.None)
             {
                 search = await SearchByBackendAsync(option.SearchBackend, prompt);
-                searchElapsed = stopwatch.Elapsed;
                 ResponseMetaText.Text = $"已检索 {search.Sources.Count} 条资料，正在整理…";
                 SetOutputMarkdown("正在结合检索资料生成回答…", null);
             }
 
-            // 每栏各自计时：从该栏请求真正发出开始，到它自己完成结束。
-            var outcome = _compareMode && _compareChoice is not null
+            var result = _compareMode && _compareChoice is not null
                 ? await ExecuteCompareAsync(option, prompt, provider, search, images)
                 : await ExecuteWithStreamingAsync(option, prompt, provider, search, images);
-            var result = outcome.Result;
 
             var displayAnswer = AppendSources(result.Answer, search);
-            var reasoning = string.IsNullOrWhiteSpace(result.Reasoning) ? null : result.Reasoning;
+            var reasoning = option.Mode == WorkflowMode.Think ? result.Reasoning : null;
             _lastAnswer = displayAnswer;
             SetOutputMarkdown(displayAnswer, reasoning);
             // 不把图片放进会话：历史轮次不再重发图片（见 AiService 的说明），
@@ -756,20 +721,14 @@ public partial class MainWindow : Window
             _conversation.Add(new ConversationTurn("assistant", result.Answer));
             TrimConversation();
             stopwatch.Stop();
+            var sourceText = search is null ? string.Empty : $"，{search.Sources.Count} 条来源";
+            ResponseMetaText.Text =
+                $"{stopwatch.Elapsed.TotalSeconds:F1} 秒{sourceText} · Enter 追问 · ← 返回";
 
             if (_compareMode)
             {
-                PrimaryModelText.Text =
-                    $"{provider.Name} · {provider.SelectedModel} · {FormatMetrics(outcome)}";
+                PrimaryMetaText.Text = $"{stopwatch.Elapsed.TotalSeconds:F1} 秒";
             }
-            else
-            {
-                var searchText = search is null
-                    ? string.Empty
-                    : $" · 检索 {searchElapsed.TotalSeconds:F1}s";
-                ResponseMetaText.Text = $"{FormatMetrics(outcome)}{searchText} · Enter 追问";
-            }
-
             StatusText.Text = "执行完成";
 
             // 首轮提问时才确定话题 id 与标题，避免空话题也占一个 id。
@@ -792,10 +751,7 @@ public partial class MainWindow : Window
                 ImageCount = images.Count,
                 SourceCount = search?.Sources.Count ?? 0,
                 TopicId = _topicId,
-                TopicTitle = _topicTitle,
-                PromptTokens = result.Usage?.PromptTokens ?? 0,
-                CompletionTokens = result.Usage?.CompletionTokens ?? 0,
-                TimeToFirstTokenMs = (int)(result.TimeToFirstToken?.TotalMilliseconds ?? 0)
+                TopicTitle = _topicTitle
             });
         }
         catch (OperationCanceledException) when (_lastRequestCancelledByUser)
@@ -848,74 +804,16 @@ public partial class MainWindow : Window
     // 只有选中检索类功能时才显示来源切换条；其余功能没有可切换的来源。
     private void RefreshSourceStrip()
     {
-        var isSearch = FunctionList.SelectedItem is FunctionOption selectedFunction &&
-                       IsSearchFunction(selectedFunction);
-
-        SourceStrip.Visibility = isSearch ? Visibility.Visible : Visibility.Collapsed;
-
-        if (isSearch)
+        if (FunctionList.SelectedItem is not FunctionOption option || !IsSearchFunction(option))
         {
-            var current = (FunctionOption)FunctionList.SelectedItem;
-            ApplySourceChip(SourceGeneralChip, current.SearchBackend == SearchBackend.TavilyGeneral);
-            ApplySourceChip(SourceNewsChip, current.SearchBackend == SearchBackend.TavilyNews);
-            ApplySourceChip(SourceZhihuChip, current.SearchBackend == SearchBackend.Zhihu);
-        }
-
-        RefreshThinkingChips();
-    }
-
-    // 思考开关：OFF/ON 两个 chip，状态存在配置里，跨功能共享。
-    private void RefreshThinkingChips()
-    {
-        ApplySourceChip(ThinkingOffChip, !_thinkingEnabled);
-        ApplySourceChip(ThinkingOnChip, _thinkingEnabled);
-
-        var capability = ModelCapabilities.Infer(_currentProvider?.SelectedModel ?? string.Empty);
-        var forcedLow = !_thinkingEnabled && capability.CanDisableReasoning == false;
-
-        ThinkingOffChip.ToolTip = forcedLow
-            ? "关闭思考：当前模型始终思考，会自动退到最小强度 low"
-            : "关闭思考：发送 effort=none，跳过推理（PgUp/PgDn）";
-
-        // PgUp/PgDn 切哪一个，取决于当前功能暴露了哪一组模式。
-        var isSearch = FunctionList.SelectedItem is FunctionOption option && IsSearchFunction(option);
-        ModeHintText.Text = isSearch
-            ? "PgUp/PgDn 切来源 · Alt+1/2/3 直达"
-            : "PgUp/PgDn 切思考";
-
-        // 打开思考但模型不支持推理时，提前说清楚。
-        if (_thinkingEnabled && !capability.SupportsReasoning &&
-            !string.IsNullOrWhiteSpace(_currentProvider?.SelectedModel))
-        {
-            ModeHintText.Text = "当前模型可能不支持推理（仍会按 ON 发送强度）";
-        }
-    }
-
-    private void ThinkingChip_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is Button { Tag: string tag } && bool.TryParse(tag, out var enabled))
-        {
-            SetThinkingEnabled(enabled);
-        }
-    }
-
-    private void SetThinkingEnabled(bool enabled)
-    {
-        if (_thinkingEnabled == enabled)
-        {
+            SourceStrip.Visibility = Visibility.Collapsed;
             return;
         }
 
-        _thinkingEnabled = enabled;
-        _config.ThinkingEnabled = enabled;
-        RefreshThinkingChips();
-        SaveConfigInBackground();
-        StatusText.Text = enabled ? "思考已开启" : "思考已关闭";
-    }
-
-    private void CycleThinking()
-    {
-        SetThinkingEnabled(!_thinkingEnabled);
+        SourceStrip.Visibility = Visibility.Visible;
+        ApplySourceChip(SourceGeneralChip, option.SearchBackend == SearchBackend.TavilyGeneral);
+        ApplySourceChip(SourceNewsChip, option.SearchBackend == SearchBackend.TavilyNews);
+        ApplySourceChip(SourceZhihuChip, option.SearchBackend == SearchBackend.Zhihu);
     }
 
     private void ApplySourceChip(Button chip, bool isActive)
@@ -996,7 +894,7 @@ public partial class MainWindow : Window
     //
     // 单模型和双模型对比共用这一套：一个「栏」就是一个 StreamTarget，
     // 两条流各写各的缓冲区，渲染时一次读回两份。
-    private async Task<PaneOutcome> ExecuteWithStreamingAsync(
+    private async Task<AiResult> ExecuteWithStreamingAsync(
         FunctionOption option,
         string prompt,
         ProviderConfig provider,
@@ -1027,7 +925,7 @@ public partial class MainWindow : Window
 
     // 双模型对比：同一个问题、同一份检索资料，同时问两个模型，各写自己那一栏。
     // 检索只做一次（两个模型看到同样的资料才可比），右侧答案只展示、不写历史。
-    private async Task<PaneOutcome> ExecuteCompareAsync(
+    private async Task<AiResult> ExecuteCompareAsync(
         FunctionOption option,
         string prompt,
         ProviderConfig provider,
@@ -1044,6 +942,7 @@ public partial class MainWindow : Window
         ResetStream(_primaryStream);
         ResetStream(_compareStream);
         CompareBusyProgress.Visibility = Visibility.Visible;
+        _compareStopwatch.Restart();
         StartStreamTimer();
 
         try
@@ -1056,9 +955,9 @@ public partial class MainWindow : Window
                 conversation, cancellation.Token);
 
             // 两边都要等完：一侧失败不该让另一侧的结果消失。
-            PaneOutcome? primary = null;
+            AiResult? primary = null;
             string? primaryError = null;
-            PaneOutcome? compare = null;
+            AiResult? compare = null;
             string? compareError = null;
             OperationCanceledException? cancellationException = null;
 
@@ -1088,22 +987,21 @@ public partial class MainWindow : Window
                 compareError = exception.Message;
             }
 
-            // 右栏用「它自己的」耗时与用量，不能拿两栏的总时间充数。
+            var compareElapsed = _compareStopwatch.Elapsed;
             if (compare is not null)
             {
-                SetCompareMarkdown(AppendSources(compare.Result.Answer, search), null);
-                CompareModelText.Text =
-                    $"{compareChoice.Provider.Name} · {compareChoice.Model} · {FormatMetrics(compare)}";
+                SetCompareMarkdown(AppendSources(compare.Answer, search), null);
+                CompareMetaText.Text = $"完成 · {compareElapsed.TotalSeconds:F1} 秒";
             }
             else if (compareError is not null)
             {
                 SetCompareMarkdown("## 对比失败\n\n" + compareError, null);
-                CompareModelText.Text = $"{compareChoice.Provider.Name} · {compareChoice.Model} · 失败";
+                CompareMetaText.Text = "对比失败";
             }
             else
             {
                 SetCompareMarkdown("## 已取消\n\n请求已取消。", null);
-                CompareModelText.Text = $"{compareChoice.Provider.Name} · {compareChoice.Model} · 已取消";
+                CompareMetaText.Text = "已取消";
             }
 
             if (cancellationException is not null)
@@ -1127,28 +1025,8 @@ public partial class MainWindow : Window
         }
     }
 
-    // 一栏的结果 + 它自己的耗时（从该栏请求发出到该栏完成）。
-    private sealed record PaneOutcome(AiResult Result, TimeSpan Elapsed);
-
-    // 回答页每栏那一行指标：耗时 · 首字 · 输入→输出 token。
-    private static string FormatMetrics(PaneOutcome outcome)
-    {
-        var parts = new List<string> { $"{outcome.Elapsed.TotalSeconds:F1}s" };
-
-        if (outcome.Result.TimeToFirstToken is { } firstToken)
-        {
-            parts.Add($"首字 {firstToken.TotalSeconds:F1}s");
-        }
-
-        parts.Add(outcome.Result.Usage is { HasAny: true } usage
-            ? $"{usage.PromptTokens}→{usage.CompletionTokens} tok"
-            : "tok —");
-
-        return string.Join(" · ", parts);
-    }
-
     // 跑一个回答栏：先流式，失败退回非流式。取消原样上抛，由调用方区分「取消/超时」。
-    private async Task<PaneOutcome> RunPaneAsync(
+    private async Task<AiResult> RunPaneAsync(
         StreamTarget target,
         FunctionOption option,
         ProviderConfig provider,
@@ -1159,12 +1037,9 @@ public partial class MainWindow : Window
         IReadOnlyList<ConversationTurn> conversation,
         CancellationToken cancellationToken)
     {
-        // 每栏独立秒表：这是「两个回答计时分开」的唯一正确做法。
-        var paneStopwatch = System.Diagnostics.Stopwatch.StartNew();
-
         try
         {
-            var result = await Task.Run(() => _aiService.ExecuteStreamingAsync(
+            return await Task.Run(() => _aiService.ExecuteStreamingAsync(
                 option,
                 prompt,
                 provider,
@@ -1173,11 +1048,7 @@ public partial class MainWindow : Window
                 images,
                 conversation,
                 (content, reasoning) => AppendDelta(target, content, reasoning),
-                _thinkingEnabled,
                 cancellationToken));
-
-            paneStopwatch.Stop();
-            return new PaneOutcome(result, paneStopwatch.Elapsed);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -1186,12 +1057,8 @@ public partial class MainWindow : Window
             ErrorLog.Write("流式请求失败，回退到非流式", exception);
             ResetStream(target);
 
-            var result = await _aiService.ExecuteAsync(
-                option, prompt, provider, apiKey, search, images, conversation,
-                _thinkingEnabled, cancellationToken);
-
-            paneStopwatch.Stop();
-            return new PaneOutcome(result, paneStopwatch.Elapsed);
+            return await _aiService.ExecuteAsync(
+                option, prompt, provider, apiKey, search, images, conversation, cancellationToken);
         }
     }
 
@@ -1260,17 +1127,7 @@ public partial class MainWindow : Window
 
         if (primaryContent is not null)
         {
-            if (_compareMode)
-            {
-                PrimaryModelText.Text = _currentProvider is null
-                    ? $"左栏 · 生成中 {primaryContent.Length} 字"
-                    : $"{_currentProvider.Name} · {_currentProvider.SelectedModel} · 生成中 {primaryContent.Length} 字";
-            }
-            else
-            {
-                ResponseMetaText.Text = $"正在生成… {primaryContent.Length} 字";
-            }
-
+            ResponseMetaText.Text = $"正在生成… {primaryContent.Length} 字";
             SetOutputMarkdown(
                 primaryContent.Length == 0 ? "正在生成回答…" : primaryContent,
                 string.IsNullOrEmpty(primaryReasoning) ? null : primaryReasoning);
@@ -1280,9 +1137,7 @@ public partial class MainWindow : Window
 
         if (compareContent is not null)
         {
-            CompareModelText.Text = _compareChoice is null
-                ? $"右栏 · 生成中 {compareContent.Length} 字"
-                : $"{_compareChoice.Provider.Name} · {_compareChoice.Model} · 生成中 {compareContent.Length} 字";
+            CompareMetaText.Text = $"正在生成… {compareContent.Length} 字";
             SetCompareMarkdown(
                 compareContent.Length == 0
                     ? (string.IsNullOrEmpty(compareReasoning) ? "正在生成回答…" : "正在思考…")
@@ -1349,7 +1204,6 @@ public partial class MainWindow : Window
         ResetForNewRequest();
         ResponsePanel.Visibility = Visibility.Collapsed;
         FunctionList.Visibility = Visibility.Visible;
-        UpdateModeStripVisibility();
         FunctionList.SelectedIndex = 0;
 
         StatusText.Text = "已开始新话题";
@@ -1415,53 +1269,19 @@ public partial class MainWindow : Window
         OutputRichText.Document = MarkdownRenderer.Render(markdown);
         OutputRichText.ScrollToHome();
 
-        // 对比模式下左右两栏都是完整回答，跨栏的「思考过程」只会让人搞不清它属于哪个模型。
+        // 对比模式下左右两栏都是完整回答，跨栏的「思考过程」展开器只会让人搞不清
+        // 它属于哪个模型，索性不显示。
         if (string.IsNullOrWhiteSpace(reasoning) || _compareMode)
         {
             ThinkingRichText.Document = MarkdownRenderer.Render(string.Empty);
-            ReasoningChip.Visibility = Visibility.Collapsed;
-            ReasoningBox.Visibility = Visibility.Collapsed;
+            ThinkingExpander.Visibility = Visibility.Collapsed;
+            ThinkingExpander.IsExpanded = false;
             return;
         }
 
-        // 推理过程只占一行：想看的点开，不想看的完全不占高度。
-        ReasoningChip.Content = $"已思考 · {reasoning.Length} 字";
-        ReasoningChip.Visibility = Visibility.Visible;
-
-        // 用户已经展开时不要因为流式刷新把它收起来。
-        if (ReasoningBox.Visibility != Visibility.Visible)
-        {
-            ReasoningBox.Visibility = Visibility.Collapsed;
-        }
-
         ThinkingRichText.Document = MarkdownRenderer.Render(reasoning);
-    }
-
-    private void ReasoningChip_Click(object sender, RoutedEventArgs e)
-    {
-        ReasoningBox.Visibility = ReasoningBox.Visibility == Visibility.Visible
-            ? Visibility.Collapsed
-            : Visibility.Visible;
-    }
-
-    // 模式条（思考 OFF/ON、检索来源、对比开关）只属于「选功能」这一步：
-    // 看回答时把它收起来，把高度让给正文。Ctrl+D 在回答页仍然可用。
-    private void UpdateModeStripVisibility()
-    {
-        var isAnswering = ResponsePanel.Visibility == Visibility.Visible;
-
-        ModeStrip.Visibility = isAnswering ? Visibility.Collapsed : Visibility.Visible;
-        HomeExtras.Visibility = isAnswering ? Visibility.Collapsed : Visibility.Visible;
-    }
-
-    // 主页那张「当前模型能力」提示：模型一换就更新。
-    private void UpdateHomeModelCapability()
-    {
-        var current = CurrentPrimaryChoice();
-
-        ModelCapabilityText.Text = current is null
-            ? "还没有可用模型：到设置里添加提供商并勾选启用模型。"
-            : $"当前模型：{BuildModelToolTip(current)}";
+        ThinkingExpander.Visibility = Visibility.Visible;
+        ThinkingExpander.IsExpanded = false;
     }
 
     private static string AppendSources(string answer, SearchPacket? search)
@@ -1769,19 +1589,20 @@ public partial class MainWindow : Window
         {
             StatusText.Text = $"已选择：{option.Name}，Enter 执行";
 
-            // 思考现在是独立开关：只提示「开关与当前模型能力不匹配」的情况。
+            // 能力表能告诉我们「当前模型是否支持推理」。选到「深度思考」但模型不支持时
+            // 提前说清楚，免得用户以为它真在深思。
             if (_currentProvider is { } provider && !string.IsNullOrWhiteSpace(provider.SelectedModel))
             {
                 var capability = ModelCapabilities.Infer(provider.SelectedModel);
 
-                if (_thinkingEnabled && !capability.SupportsReasoning)
+                if (option.Mode == WorkflowMode.Think && !capability.SupportsReasoning)
                 {
                     StatusText.Text = $"已选择：{option.Name}（当前模型可能不支持推理）";
                 }
-                else if (!_thinkingEnabled && capability.CanDisableReasoning == false)
+                else if (option.Mode == WorkflowMode.Answer && capability.CanDisableReasoning == false)
                 {
-                    // 这类模型关不掉思考：会退到最小强度 low，耗时仍会长一些。
-                    StatusText.Text = $"已选择：{option.Name}（该模型始终思考，将按最低强度发送）";
+                    // 这类模型关不掉思考：普通回答也会先思考，耗时会长一些。
+                    StatusText.Text = $"已选择：{option.Name}（该模型始终思考，可能较慢）";
                 }
             }
         }
@@ -1789,97 +1610,58 @@ public partial class MainWindow : Window
         RefreshSourceStrip();
     }
 
-    // 模型选择框：单栏时只有左边一个；对比模式下并排两个（左 = 主模型，右 = 对比模型）。
-    private void LeftModelComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    // 点击模型 tab 切换。视觉上的「选中」由重建 tab 列表实现（模型数量很少，重建很便宜）。
+    private void ModelTab_Click(object sender, MouseButtonEventArgs e)
     {
-        if (_suppressModelSelection || LeftModelComboBox.SelectedItem is not ModelChoice choice)
+        if (sender is FrameworkElement { Tag: ModelTabItem item })
         {
-            return;
+            ApplyModelChoice(item.Choice);
+            e.Handled = true;
         }
-
-        ApplyModelChoice(choice);
-    }
-
-    private void RightModelComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_suppressModelSelection || RightModelComboBox.SelectedItem is not ModelChoice choice)
-        {
-            return;
-        }
-
-        _compareChoice = choice;
-        _config.CompareProviderId = choice.Provider.Id;
-        _config.CompareModel = choice.Model;
-        RightModelComboBox.ToolTip = BuildModelToolTip(choice);
-        SaveConfigInBackground();
     }
 
     private void RefreshModelChoices()
     {
-        _suppressModelSelection = true;
-        try
-        {
-            // 只列「已启用」的模型：设置里没勾选的模型不出现在主界面。
-            _modelChoices = _config.Providers
-                .SelectMany(provider => provider.EffectiveModels()
-                    .Select(model => new ModelChoice(provider, model)))
-                .ToList();
+        // 只列「已启用」的模型：设置里没勾选的模型不出现在主界面。
+        _modelChoices = _config.Providers
+            .SelectMany(provider => provider.EffectiveModels()
+                .Select(model => new ModelChoice(provider, model)))
+            .ToList();
 
-            var preferred = _modelChoices.FirstOrDefault(choice =>
-                                choice.Provider.Id == _config.SelectedProviderId &&
-                                choice.Model.Equals(
-                                    choice.Provider.SelectedModel,
-                                    StringComparison.OrdinalIgnoreCase))
-                            ?? _modelChoices.FirstOrDefault();
+        var preferred = _modelChoices.FirstOrDefault(choice =>
+                            choice.Provider.Id == _config.SelectedProviderId &&
+                            choice.Model.Equals(
+                                choice.Provider.SelectedModel,
+                                StringComparison.OrdinalIgnoreCase))
+                        ?? _modelChoices.FirstOrDefault();
 
-            _currentProvider = preferred?.Provider ?? _config.Providers.FirstOrDefault();
+        _currentProvider = preferred?.Provider ?? _config.Providers.FirstOrDefault();
 
-            LeftModelComboBox.ItemsSource = null;
-            LeftModelComboBox.ItemsSource = _modelChoices;
-            LeftModelComboBox.SelectedItem = preferred;
-            LeftModelComboBox.ToolTip = preferred is null
-                ? "请先在设置里配置模型"
-                : BuildModelToolTip(preferred);
+        // 同一模型名出现在多个提供商下时，tab 上补提供商名，否则只显示模型名。
+        var duplicatedModels = _modelChoices
+            .GroupBy(choice => choice.Model, StringComparer.OrdinalIgnoreCase)
+            .Where(group => group.Select(choice => choice.Provider.Id).Distinct().Count() > 1)
+            .Select(group => group.Key)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-            RefreshCompareOptions();
-            UpdateAttachmentTargetText();
-            UpdateHomeModelCapability();
-        }
-        finally
-        {
-            _suppressModelSelection = false;
-        }
+        var tabs = _modelChoices
+            .Select(choice => new ModelTabItem(
+                choice,
+                IsSameChoice(choice, preferred),
+                duplicatedModels.Contains(choice.Model)
+                    ? $"{choice.Provider.Name} · {choice.Model}"
+                    : choice.Model,
+                BuildModelTabToolTip(choice)))
+            .ToList();
 
-        // 配置里的对比模式要在启动/设置回来后恢复。
+        ModelTabStrip.ItemsSource = null;
+        ModelTabStrip.ItemsSource = tabs;
+        ModelTabScroll.Visibility = tabs.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        UpdateAttachmentTargetText();
+
+        // 模型集合变了（切换 tab、或从设置回来）：对比栏的有效性与标签都要跟着刷新。
         ApplyCompareMode(_config.CompareMode, save: false);
-    }
-
-    // 右栏候选 = 已启用且不等于左栏当前模型。
-    private void RefreshCompareOptions()
-    {
-        var wasSuppressed = _suppressModelSelection;
-        _suppressModelSelection = true;
-        try
-        {
-            var candidates = CompareCandidates();
-
-            RightModelComboBox.ItemsSource = null;
-            RightModelComboBox.ItemsSource = candidates;
-
-            var stored = candidates.FirstOrDefault(choice =>
-                choice.Provider.Id == _config.CompareProviderId &&
-                choice.Model.Equals(_config.CompareModel, StringComparison.OrdinalIgnoreCase));
-
-            _compareChoice = stored ?? candidates.FirstOrDefault();
-            RightModelComboBox.SelectedItem = _compareChoice;
-            RightModelComboBox.ToolTip = _compareChoice is null
-                ? "需要在设置里启用第二个模型"
-                : BuildModelToolTip(_compareChoice);
-        }
-        finally
-        {
-            _suppressModelSelection = wasSuppressed;
-        }
     }
 
     private static bool IsSameChoice(ModelChoice left, ModelChoice? right)
@@ -1889,8 +1671,9 @@ public partial class MainWindow : Window
                left.Model.Equals(right.Model, StringComparison.OrdinalIgnoreCase);
     }
 
-    // 悬停提示：提供商 / 模型 + 能力标签（图片、推理、是否始终思考、上下文长度）。
-    private static string BuildModelToolTip(ModelChoice choice)    {
+    // tab 悬停提示：提供商 / 模型 + 能力标签（图片、推理、是否始终思考、上下文长度）。
+    private static string BuildModelTabToolTip(ModelChoice choice)
+    {
         var capability = ModelCapabilities.Infer(choice.Model);
         var parts = new List<string> { $"{choice.Provider.Name} / {choice.Model}" };
 
@@ -1906,110 +1689,29 @@ public partial class MainWindow : Window
 
         if (capability.ContextTokens is { } tokens and > 0)
         {
-            parts.Add($"上下文 {FormatContextTokens(tokens)}");
+            parts.Add($"上下文 {tokens / 1000}K");
         }
 
         return string.Join(" · ", parts);
     }
 
-    // 上下文长度：100 万以上用 M，避免出现「1047K」这种读起来费劲的数字。
-    private static string FormatContextTokens(int tokens)
+    private sealed class ModelTabItem
     {
-        return tokens >= 1_000_000
-            ? $"{tokens / 1_000_000d:0.#}M"
-            : $"{Math.Round(tokens / 1000d):0}K";
-    }
-
-    // Tab 切左边（主）模型；` 切右边（对比）模型；按住 Shift 反向。
-    // 都在已启用模型里循环。
-    private void CycleModelChoice(bool rightSide, bool backwards)
-    {
-        var step = backwards ? -1 : 1;
-
-        if (rightSide)
+        public ModelTabItem(ModelChoice choice, bool isActive, string label, string toolTip)
         {
-            if (!_compareMode)
-            {
-                return;
-            }
-
-            var candidates = CompareCandidates();
-            if (candidates.Count == 0)
-            {
-                return;
-            }
-
-            var index = candidates.FindIndex(choice => IsSameChoice(choice, _compareChoice));
-            var next = candidates[Wrap(index + step, candidates.Count)];
-            _compareChoice = next;
-            _config.CompareProviderId = next.Provider.Id;
-            _config.CompareModel = next.Model;
-
-            _suppressModelSelection = true;
-            try
-            {
-                RightModelComboBox.SelectedItem = next;
-                RightModelComboBox.ToolTip = BuildModelToolTip(next);
-            }
-            finally
-            {
-                _suppressModelSelection = false;
-            }
-
-            SaveConfigInBackground();
-            return;
+            Choice = choice;
+            IsActive = isActive;
+            Label = label;
+            ToolTip = toolTip;
         }
 
-        if (_modelChoices.Count == 0)
-        {
-            return;
-        }
+        public ModelChoice Choice { get; }
 
-        var primary = CurrentPrimaryChoice();
-        var primaryIndex = primary is null
-            ? (backwards ? 0 : -1)
-            : _modelChoices.FindIndex(choice => IsSameChoice(choice, primary));
-        var nextPrimary = _modelChoices[Wrap(primaryIndex + step, _modelChoices.Count)];
+        public string Label { get; }
 
-        ApplyModelChoice(nextPrimary);
-    }
+        public string ToolTip { get; }
 
-    // 负索引也能正确取模：C# 的 % 对负数返回负值，直接用会越界。
-    private static int Wrap(int index, int count)
-    {
-        return ((index % count) + count) % count;
-    }
-    // 仅供 CI 截图：简化后的单栏回答页（含「已思考」折叠提示与一行指标）。
-    public void ShowAnswerPreview()
-    {
-        ApplyCompareMode(false, save: false);
-
-        ResponsePanel.Visibility = Visibility.Visible;
-        FunctionList.Visibility = Visibility.Collapsed;
-        UpdateModeStripVisibility();
-
-        var model = _currentProvider is null
-            ? "gpt-4.1-mini"
-            : _currentProvider.SelectedModel;
-        ResponseModeText.Text = $"回答 · {model}";
-        ResponseMetaText.Text = "1.8s · 首字 0.4s · 480→210 tok · Enter 追问";
-
-        SetOutputMarkdown(
-            """
-            ## 要点
-
-            先给结论，再补一句理由。
-
-            - 回答页只保留正文与少量提示信息
-            - 推理过程收成一行，想看的点开
-
-            行内公式 $E = mc^2$ 正常渲染。
-            """,
-            """
-            1. 先判断问题类型；
-            2. 再看是否需要举例；
-            3. 最后压缩成三句话。
-            """);
+        public bool IsActive { get; }
     }
 
     // 仅供 CI 截图：把面板切到「对比模式」并填两段示例回答。
@@ -2019,18 +1721,14 @@ public partial class MainWindow : Window
         ApplyCompareMode(true, save: false);
 
         ResponsePanel.Visibility = Visibility.Visible;
-        UpdateModeStripVisibility();
         FunctionList.Visibility = Visibility.Collapsed;
         ResponseModeText.Text = "回答 · 双模型对比";
         ResponseMetaText.Text = "1.8 秒 · Enter 追问 · ← 返回";
 
-        // 每栏一行：模型 · 耗时 · 首字 · token，与真实结果一致。
-        PrimaryModelText.Text = _currentProvider is null
-            ? "左栏 · 1.8s · 首字 0.4s · 480→210 tok"
-            : $"{_currentProvider.Name} · {_currentProvider.SelectedModel} · 1.8s · 首字 0.4s · 480→210 tok";
-        CompareModelText.Text = _compareChoice is null
-            ? "右栏 · 2.1s · 首字 0.6s · 512→240 tok"
-            : $"{_compareChoice.Provider.Name} · {_compareChoice.Model} · 2.1s · 首字 0.6s · 512→240 tok";
+        PrimaryModelText.Text = "OpenAI · gpt-4.1-mini";
+        PrimaryMetaText.Text = "完成 · 1.8 秒";
+        CompareModelText.Text = "DeepSeek · deepseek-flash";
+        CompareMetaText.Text = "完成 · 2.1 秒";
 
         SetOutputMarkdown(
             """
@@ -2066,6 +1764,23 @@ public partial class MainWindow : Window
         ApplyCompareMode(CompareModeButton.IsChecked == true, save: true);
     }
 
+    private void CycleCompareModelButton_Click(object sender, RoutedEventArgs e)
+    {
+        var candidates = CompareCandidates();
+        if (candidates.Count == 0)
+        {
+            return;
+        }
+
+        var index = candidates.FindIndex(choice => IsSameChoice(choice, _compareChoice));
+        _compareChoice = candidates[(index + 1) % candidates.Count];
+
+        _config.CompareProviderId = _compareChoice.Provider.Id;
+        _config.CompareModel = _compareChoice.Model;
+        RefreshCompareLabels();
+        SaveConfigInBackground();
+    }
+
     private void ApplyCompareMode(bool enabled, bool save)
     {
         if (_applyingCompareMode)
@@ -2080,46 +1795,30 @@ public partial class MainWindow : Window
             var available = CompareCandidates().Count > 0;
             _compareMode = enabled && available;
 
-            CompareModeButton.IsChecked = _compareMode;
+            if (enabled && !available)
+            {
+                StatusText.Text = "需要在设置里启用至少两个模型才能对比";
+            }
 
-            // 分栏
+            CompareModeButton.IsChecked = _compareMode;
             ComparePane.Visibility = _compareMode ? Visibility.Visible : Visibility.Collapsed;
             CompareSplitterColumn.Width = _compareMode ? new GridLength(10) : new GridLength(0);
             CompareColumn.Width = _compareMode
                 ? new GridLength(1, GridUnitType.Star)
                 : new GridLength(0);
-
             PrimaryModelText.Visibility = _compareMode ? Visibility.Visible : Visibility.Collapsed;
+            PrimaryMetaText.Visibility = _compareMode ? Visibility.Visible : Visibility.Collapsed;
 
-            // 对比模式下两栏各自显示指标，共享的那行元信息就藏起来，避免和两栏打架。
+            // 对比模式下两栏各自显示耗时，共享的那行元信息就藏起来，避免和两栏打架。
             ResponseMetaText.Visibility = _compareMode ? Visibility.Collapsed : Visibility.Visible;
-
-            // 模型选择框：单栏一个，对比模式两个。
-            _suppressModelSelection = true;
-            try
-            {
-                RightModelComboBox.Visibility = _compareMode ? Visibility.Visible : Visibility.Collapsed;
-                CompareArrowText.Visibility = _compareMode ? Visibility.Visible : Visibility.Collapsed;
-                LeftModelLabel.Text = _compareMode ? "左" : "模型";
-            }
-            finally
-            {
-                _suppressModelSelection = false;
-            }
 
             if (_compareMode)
             {
-                RefreshCompareOptions();
+                RefreshCompareLabels();
                 PrimaryModelText.Text = _currentProvider is null
                     ? string.Empty
                     : $"{_currentProvider.Name} · {_currentProvider.SelectedModel}";
             }
-            else if (enabled && !available)
-            {
-                StatusText.Text = "需要在设置里启用至少两个模型才能对比";
-            }
-
-            UpdateShortcutHint();
 
             if (save)
             {
@@ -2145,17 +1844,30 @@ public partial class MainWindow : Window
         return _modelChoices.FirstOrDefault(choice =>
                    _currentProvider is not null &&
                    choice.Provider.Id == _currentProvider.Id &&
-                   choice.Model.Equals(choice.Provider.SelectedModel, StringComparison.OrdinalIgnoreCase))
-               ?? LeftModelComboBox.SelectedItem as ModelChoice
+                   choice.Model.Equals(_currentProvider.SelectedModel, StringComparison.OrdinalIgnoreCase))
                ?? _modelChoices.FirstOrDefault();
     }
 
-    // 底栏提示随模式变化：单栏时 Tab 切模型，对比时 Tab 切左、` 切右。
-    private void UpdateShortcutHint()
+    private void RefreshCompareLabels()
     {
-        ShortcutHintText.Text = _compareMode
-            ? "Tab/⇧Tab 左 · ` /⇧` 右"
-            : "ESC 关闭 · Tab/⇧Tab 换模型";
+        var candidates = CompareCandidates();
+        if (candidates.Count == 0)
+        {
+            _compareChoice = null;
+            CompareModelText.Text = "需要在设置里启用第二个模型";
+            CompareModelText.ToolTip = null;
+            CycleCompareModelButton.IsEnabled = false;
+            return;
+        }
+
+        var stored = candidates.FirstOrDefault(choice =>
+            choice.Provider.Id == _config.CompareProviderId &&
+            choice.Model.Equals(_config.CompareModel, StringComparison.OrdinalIgnoreCase));
+
+        _compareChoice = stored ?? candidates[0];
+        CompareModelText.Text = $"{_compareChoice.Provider.Name} · {_compareChoice.Model}";
+        CompareModelText.ToolTip = BuildModelTabToolTip(_compareChoice);
+        CycleCompareModelButton.IsEnabled = candidates.Count > 1;
     }
 
     private void ApplyModelChoice(ModelChoice choice)
@@ -2164,23 +1876,13 @@ public partial class MainWindow : Window
         choice.Provider.SelectedModel = choice.Model;
         _config.SelectedProviderId = choice.Provider.Id;
 
-        _suppressModelSelection = true;
-        try
-        {
-            LeftModelComboBox.SelectedItem = choice;
-            LeftModelComboBox.ToolTip = BuildModelToolTip(choice);
-        }
-        finally
-        {
-            _suppressModelSelection = false;
-        }
+        // 重建 tab 列表以更新「当前选中」高亮。
+        RefreshModelChoices();
 
-        // 主模型变了，右栏候选也要跟着排除它。
-        RefreshCompareOptions();
         UpdateAttachmentTargetText();
-        UpdateHomeModelCapability();
         SaveConfigInBackground();
     }
+
     private void SettingsButton_Click(object sender, RoutedEventArgs e)
     {
         OpenSettings();
@@ -2279,7 +1981,6 @@ public partial class MainWindow : Window
         PromptRowDefinition.Height = GridLength.Auto;
         ResponsePanel.Visibility = Visibility.Collapsed;
         FunctionList.Visibility = Visibility.Visible;
-        UpdateModeStripVisibility();
         ClearPendingAttachments();
         StatusText.Text = "↑ ↓ 选择功能，Enter 执行";
         FocusPromptEditor();
@@ -2299,7 +2000,6 @@ public partial class MainWindow : Window
         PromptRowDefinition.Height = GridLength.Auto;
         ResponsePanel.Visibility = Visibility.Collapsed;
         FunctionList.Visibility = Visibility.Visible;
-        UpdateModeStripVisibility();
         SelectFirstFunction();
         RefreshSourceStrip();
         ClearPendingAttachments();

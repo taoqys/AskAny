@@ -203,9 +203,8 @@ public partial class App : Application
 
         // --screenshot <输出> [功能索引 | compare]：可选指定选中哪一项，
         // 用于截到来源切换条这类「只在特定选中项下出现」的界面；
-        // 传 compare 截双模型对比分栏，传 answer 截简化后的单栏回答页。
+        // 传 compare 则截双模型对比的分栏布局。
         var previewCompare = false;
-        var previewAnswer = false;
         if (isScreenshot && e.Args.Length >= 3)
         {
             if (int.TryParse(e.Args[2], out var previewFunctionIndex))
@@ -215,10 +214,6 @@ public partial class App : Application
             else if (e.Args[2].Equals("compare", StringComparison.OrdinalIgnoreCase))
             {
                 previewCompare = true;
-            }
-            else if (e.Args[2].Equals("answer", StringComparison.OrdinalIgnoreCase))
-            {
-                previewAnswer = true;
             }
         }
 
@@ -231,7 +226,7 @@ public partial class App : Application
             // 阻塞 UI 线程会直接死锁（--dump-config 栽过同一个坑）。
             // 改为异步等待、截完自行关闭（ShutdownMode 是 OnExplicitShutdown）。
             SafeTask.Run(
-                () => SaveScreenshotAfterLoadAsync(mainWindow, e.Args[1], previewCompare, previewAnswer),
+                () => SaveScreenshotAfterLoadAsync(mainWindow, e.Args[1], previewCompare),
                 "截图预览");
             return;
         }
@@ -306,8 +301,7 @@ public partial class App : Application
     private async Task SaveScreenshotAfterLoadAsync(
         MainWindow mainWindow,
         string outputPath,
-        bool previewCompare,
-        bool previewAnswer)
+        bool previewCompare)
     {
         try
         {
@@ -321,10 +315,6 @@ public partial class App : Application
         if (previewCompare)
         {
             mainWindow.ShowComparePreview();
-        }
-        else if (previewAnswer)
-        {
-            mainWindow.ShowAnswerPreview();
         }
 
         mainWindow.UpdateLayout();
@@ -377,10 +367,7 @@ public partial class App : Application
                 {
                     var plain = await service.ExecuteAsync(
                         function, "只回复“连接成功”四个字。", provider, key, null);
-                    report.AppendLine(
-                        $"非流式：成功，回答 {plain.Answer.Length} 字，" +
-                        $"tok {plain.Usage?.PromptTokens ?? 0}→{plain.Usage?.CompletionTokens ?? 0}，" +
-                        $"首字 {plain.TimeToFirstToken?.TotalSeconds:F2}s");
+                    report.AppendLine($"非流式：成功，回答 {plain.Answer.Length} 字");
                 }
                 catch (Exception exception)
                 {
@@ -399,10 +386,7 @@ public partial class App : Application
                         null,
                         null,
                         (_, _) => deltas++);
-                    report.AppendLine(
-                        $"流式  ：成功，{deltas} 个分片，最终 {streamed.Answer.Length} 字，" +
-                        $"tok {streamed.Usage?.PromptTokens ?? 0}→{streamed.Usage?.CompletionTokens ?? 0}，" +
-                        $"首字 {streamed.TimeToFirstToken?.TotalSeconds:F2}s");
+                    report.AppendLine($"流式  ：成功，{deltas} 个分片，最终 {streamed.Answer.Length} 字");
                 }
                 catch (Exception exception)
                 {

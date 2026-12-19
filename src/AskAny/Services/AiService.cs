@@ -28,7 +28,6 @@ public sealed class AiService
         SearchPacket? search,
         IReadOnlyList<ImageAttachment>? images = null,
         IReadOnlyList<ConversationTurn>? conversation = null,
-        bool thinkingEnabled = false,
         CancellationToken cancellationToken = default)
     {
         Validate(function, prompt, provider);
@@ -36,11 +35,8 @@ public sealed class AiService
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(RequestTimeout);
 
-        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-
         using var request = BuildRequest(
-            function, prompt, provider, apiKey, search, images, conversation,
-            stream: false, thinkingEnabled, includeStreamUsage: false);
+            function, prompt, provider, apiKey, search, images, conversation, stream: false);
 
         using var response = await _httpClient.SendAsync(request, timeout.Token);
         var payload = await response.Content.ReadAsStringAsync(timeout.Token);
@@ -50,13 +46,10 @@ public sealed class AiService
             throw new InvalidOperationException(HttpFailure.Describe(response.StatusCode, payload));
         }
 
-        stopwatch.Stop();
-
-        // 非流式没有「首字」语义，整体耗时即首字时间。
         return provider.Protocol switch
         {
-            ApiProtocol.Responses => ParseResponses(payload, stopwatch.Elapsed),
-            _ => ParseChatCompletions(payload, stopwatch.Elapsed)
+            ApiProtocol.Responses => ParseResponses(payload),
+            _ => ParseChatCompletions(payload)
         };
     }
 
@@ -71,77 +64,27 @@ public sealed class AiService
         IReadOnlyList<ImageAttachment>? images,
         IReadOnlyList<ConversationTurn>? conversation,
         Action<string, string> onDelta,
-        bool thinkingEnabled = false,
         CancellationToken cancellationToken = default)
     {
         Validate(function, prompt, provider);
 
-        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         using var headerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         headerTimeout.CancelAfter(StreamingHeaderTimeout);
 
-        // stream_options.include_usage 能拿到精确 token 数，但不是所有 OpenAI 兼容实现都认。
-        // 先带着发；如果被 400 拒绝，去掉它重试一次 —— 不能因为要多一个统计字段就让整条请求失败。
-        var response = await SendStreamingAsync(
-            function, prompt, provider, apiKey, search, images, conversation, thinkingEnabled,
-            includeStreamUsage: true, headerTimeout.Token);
-
-        if (response.StatusCode == HttpStatusCode.BadRequest &&
-            provider.Protocol == ApiProtocol.ChatCompletions)
-        {
-            var rejected = await response.Content.ReadAsStringAsync(cancellationToken);
-            response.Dispose();
-            ErrorLog.Write($"提供商不接受 stream_options，去掉后重试：{HttpFailure.Shorten(rejected, 160)}");
-
-            response = await SendStreamingAsync(
-                function, prompt, provider, apiKey, search, images, conversation, thinkingEnabled,
-                includeStreamUsage: false, headerTimeout.Token);
-        }
-
-        using (response)
-        {
-            if (!response.IsSuccessStatusCode)
-            {
-                var errorPayload = await response.Content.ReadAsStringAsync(cancellationToken);
-                throw new InvalidOperationException(
-                    HttpFailure.Describe(response.StatusCode, errorPayload));
-            }
-
-            return await ReadStreamAsync(
-                response, provider.Protocol, onDelta, stopwatch, cancellationToken);
-        }
-    }
-
-    private async Task<HttpResponseMessage> SendStreamingAsync(
-        FunctionOption function,
-        string prompt,
-        ProviderConfig provider,
-        string apiKey,
-        SearchPacket? search,
-        IReadOnlyList<ImageAttachment>? images,
-        IReadOnlyList<ConversationTurn>? conversation,
-        bool thinkingEnabled,
-        bool includeStreamUsage,
-        CancellationToken cancellationToken)
-    {
         using var request = BuildRequest(
-            function, prompt, provider, apiKey, search, images, conversation,
-            stream: true, thinkingEnabled, includeStreamUsage);
+            function, prompt, provider, apiKey, search, images, conversation, stream: true);
 
-        return await _httpClient.SendAsync(
+        using var response = await _httpClient.SendAsync(
             request,
             HttpCompletionOption.ResponseHeadersRead,
-            cancellationToken);
-    }
+            headerTimeout.Token);
 
-    // 读 SSE：边读边回调，同时记录首字时间与用量。
-    private async Task<AiResult> ReadStreamAsync(
-        HttpResponseMessage response,
-        ApiProtocol protocol,
-        Action<string, string> onDelta,
-        System.Diagnostics.Stopwatch stopwatch,
-        CancellationToken cancellationToken)
-    {
+        if (!response.IsSuccessStatusCode)
+        {
+            var errorPayload = await response.Content.ReadAsStringAsync(cancellationToken);
+            throw new InvalidOperationException(HttpFailure.Describe(response.StatusCode, errorPayload));
+        }
+
         using var bodyTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         bodyTimeout.CancelAfter(StreamingBodyTimeout);
 
@@ -150,8 +93,6 @@ public sealed class AiService
 
         var content = new StringBuilder();
         var reasoning = new StringBuilder();
-        TokenUsage? usage = null;
-        TimeSpan? timeToFirstToken = null;
 
         while (!reader.EndOfStream)
         {
@@ -178,31 +119,20 @@ public sealed class AiService
                 break;
             }
 
-            var chunk = ParseStreamChunk(protocol, payload);
+            var (deltaContent, deltaReasoning) = ParseStreamChunk(provider.Protocol, payload);
 
-            // 用量分片可能没有正文（chat completions 的最后一个分片就是这种），
-            // 所以不能因为「没有正文」就跳过。
-            if (chunk.Usage is { HasAny: true })
+            if (!string.IsNullOrEmpty(deltaContent))
             {
-                usage = chunk.Usage;
+                content.Append(deltaContent);
+                onDelta(deltaContent, string.Empty);
             }
 
-            if (!string.IsNullOrEmpty(chunk.Content))
+            if (!string.IsNullOrEmpty(deltaReasoning))
             {
-                timeToFirstToken ??= stopwatch.Elapsed;
-                content.Append(chunk.Content);
-                onDelta(chunk.Content, string.Empty);
-            }
-
-            if (!string.IsNullOrEmpty(chunk.Reasoning))
-            {
-                timeToFirstToken ??= stopwatch.Elapsed;
-                reasoning.Append(chunk.Reasoning);
-                onDelta(string.Empty, chunk.Reasoning);
+                reasoning.Append(deltaReasoning);
+                onDelta(string.Empty, deltaReasoning);
             }
         }
-
-        stopwatch.Stop();
 
         if (content.Length == 0 && reasoning.Length == 0)
         {
@@ -211,9 +141,7 @@ public sealed class AiService
 
         return new AiResult(
             content.Length == 0 ? "模型没有返回文本内容。" : content.ToString().Trim(),
-            reasoning.Length == 0 ? null : reasoning.ToString().Trim(),
-            usage,
-            timeToFirstToken ?? stopwatch.Elapsed);
+            reasoning.Length == 0 ? null : reasoning.ToString().Trim());
     }
 
     public async Task ValidateAsync(
@@ -229,7 +157,6 @@ public sealed class AiService
             null,
             null,
             null,
-            thinkingEnabled: false,
             cancellationToken);
     }
 
@@ -254,15 +181,12 @@ public sealed class AiService
         SearchPacket? search,
         IReadOnlyList<ImageAttachment>? images,
         IReadOnlyList<ConversationTurn>? conversation,
-        bool stream,
-        bool thinkingEnabled,
-        bool includeStreamUsage)
+        bool stream)
     {
         var systemPrompt = BuildSystemPrompt(function, search);
         var endpoint = BuildEndpoint(provider.BaseUri, provider.Protocol);
         var requestBody = BuildRequestBody(
-            function, prompt, provider, systemPrompt, images, conversation, stream,
-            thinkingEnabled, includeStreamUsage);
+            function, prompt, provider, systemPrompt, images, conversation, stream);
 
         var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
         if (!string.IsNullOrWhiteSpace(apiKey))
@@ -278,12 +202,7 @@ public sealed class AiService
         return request;
     }
 
-    private readonly record struct StreamChunk(
-        string? Content,
-        string? Reasoning,
-        TokenUsage? Usage);
-
-    private static StreamChunk ParseStreamChunk(
+    private static (string? Content, string? Reasoning) ParseStreamChunk(
         ApiProtocol protocol,
         string json)
     {
@@ -308,23 +227,15 @@ public sealed class AiService
                     throw new InvalidOperationException("流式响应失败：模型或服务端返回了失败事件。");
                 }
 
-                // Responses 的用量在结束事件里：{"type":"response.completed","response":{"usage":{...}}}
-                if (type == "response.completed" &&
-                    root.TryGetProperty("response", out var completedResponse) &&
-                    completedResponse.TryGetProperty("usage", out var completedUsage))
-                {
-                    return new StreamChunk(null, null, ParseResponsesUsage(completedUsage));
-                }
-
                 var delta = ReadString(root, "delta");
                 if (string.IsNullOrEmpty(type) || string.IsNullOrEmpty(delta))
                 {
-                    return default;
+                    return (null, null);
                 }
 
                 if (type == "response.output_text.delta")
                 {
-                    return new StreamChunk(delta, null, null);
+                    return (delta, null);
                 }
 
                 // 推理分片的事件名在不同提供商之间不完全一致，
@@ -332,66 +243,34 @@ public sealed class AiService
                 if (type.Contains("reasoning", StringComparison.Ordinal) &&
                     type.EndsWith(".delta", StringComparison.Ordinal))
                 {
-                    return new StreamChunk(null, delta, null);
+                    return (null, delta);
                 }
 
-                return default;
-            }
-
-            // Chat Completions：用量在最后一个分片的 usage 里（可能没有 choices）。
-            TokenUsage? streamUsage = null;
-            if (root.TryGetProperty("usage", out var chatUsage) &&
-                chatUsage.ValueKind == JsonValueKind.Object)
-            {
-                streamUsage = ParseChatUsage(chatUsage);
+                return (null, null);
             }
 
             if (!root.TryGetProperty("choices", out var choices) ||
                 choices.ValueKind != JsonValueKind.Array ||
                 choices.GetArrayLength() == 0)
             {
-                return new StreamChunk(null, null, streamUsage);
+                return (null, null);
             }
 
             if (!choices[0].TryGetProperty("delta", out var chatDelta))
             {
-                return new StreamChunk(null, null, streamUsage);
+                return (null, null);
             }
 
             // reasoning_content 是 DeepSeek 的字段名，部分兼容实现用 reasoning。
-            return new StreamChunk(
+            return (
                 ReadString(chatDelta, "content"),
-                ReadString(chatDelta, "reasoning_content") ?? ReadString(chatDelta, "reasoning"),
-                streamUsage);
+                ReadString(chatDelta, "reasoning_content") ?? ReadString(chatDelta, "reasoning"));
         }
         catch (JsonException)
         {
             // 无法解析的分片直接忽略，不要因此中断整条流。
-            return default;
+            return (null, null);
         }
-    }
-
-    private static TokenUsage? ParseChatUsage(JsonElement usage)
-    {
-        var prompt = ReadInt(usage, "prompt_tokens");
-        var completion = ReadInt(usage, "completion_tokens");
-        return prompt == 0 && completion == 0 ? null : new TokenUsage(prompt, completion);
-    }
-
-    private static TokenUsage? ParseResponsesUsage(JsonElement usage)
-    {
-        var input = ReadInt(usage, "input_tokens");
-        var output = ReadInt(usage, "output_tokens");
-        return input == 0 && output == 0 ? null : new TokenUsage(input, output);
-    }
-
-    private static int ReadInt(JsonElement element, string propertyName)
-    {
-        return element.TryGetProperty(propertyName, out var value) &&
-               value.ValueKind == JsonValueKind.Number &&
-               value.TryGetInt32(out var number)
-            ? number
-            : 0;
     }
 
     private static string? ReadString(JsonElement element, string propertyName)
@@ -409,12 +288,9 @@ public sealed class AiService
         string systemPrompt,
         IReadOnlyList<ImageAttachment>? images,
         IReadOnlyList<ConversationTurn>? conversation,
-        bool stream,
-        bool thinkingEnabled,
-        bool includeStreamUsage)
+        bool stream)
     {
-        // 思考现在是独立开关。老配置里若还留着「深度思考」功能项，也按开启处理。
-        var isThinking = thinkingEnabled || function.Mode == WorkflowMode.Think;
+        var isThinking = function.Mode == WorkflowMode.Think;
 
         if (provider.Protocol == ApiProtocol.Responses)
         {
@@ -456,16 +332,21 @@ public sealed class AiService
 
             if (!isThinking)
             {
-                body["reasoning"] = new Dictionary<string, object?>
+                // 「始终思考」的模型拒绝 effort=none（智谱 glm-5.3-flashx 会返回 1210），
+                // 对它们干脆不发这个字段，让服务端按默认行为走。
+                if (CanDisableReasoning(provider))
                 {
-                    ["effort"] = ResolveReasoningEffort(provider, thinking: false)
-                };
+                    body["reasoning"] = new Dictionary<string, object?>
+                    {
+                        ["effort"] = "none"
+                    };
+                }
             }
             else if (provider.SupportsReasoningControl)
             {
                 body["reasoning"] = new Dictionary<string, object?>
                 {
-                    ["effort"] = ResolveReasoningEffort(provider, thinking: true)
+                    ["effort"] = NormalizeReasoningEffort(provider.ReasoningEffort)
                 };
             }
 
@@ -516,47 +397,28 @@ public sealed class AiService
         if (stream)
         {
             chatBody["stream"] = true;
-
-            // 精确 token 用量要靠这个开关；不认它的提供商会 400，上层会去掉重试。
-            if (includeStreamUsage)
-            {
-                chatBody["stream_options"] = new Dictionary<string, object?>
-                {
-                    ["include_usage"] = true
-                };
-            }
         }
 
         if (!isThinking)
         {
             chatBody["temperature"] = 0.6;
-            if (provider.SupportsReasoningControl)
+            if (provider.SupportsReasoningControl && CanDisableReasoning(provider))
             {
-                chatBody["reasoning_effort"] = ResolveReasoningEffort(provider, thinking: false);
+                chatBody["reasoning_effort"] = "none";
             }
         }
         else if (provider.SupportsReasoningControl)
         {
-            chatBody["reasoning_effort"] = ResolveReasoningEffort(provider, thinking: true);
+            chatBody["reasoning_effort"] = NormalizeReasoningEffort(provider.ReasoningEffort);
         }
 
         return chatBody;
     }
 
-    // 思考开关对应的推理强度：
-    //   ON  → 用设置里的强度（默认 high）
-    //   OFF → 能关就发 none；「始终思考」的模型拒绝 none（智谱 glm-5.3-flashx 会返回 1210），
-    //         退到它能接受的最小强度 low。
-    private static string ResolveReasoningEffort(ProviderConfig provider, bool thinking)
+    // 未知时按「可以关闭」处理，保持既有行为不变；只有能力表明确说不行才跳过。
+    private static bool CanDisableReasoning(ProviderConfig provider)
     {
-        if (thinking)
-        {
-            return NormalizeReasoningEffort(provider.ReasoningEffort);
-        }
-
-        return ModelCapabilities.Infer(provider.SelectedModel).CanDisableReasoning == false
-            ? "low"
-            : "none";
+        return ModelCapabilities.Infer(provider.SelectedModel).CanDisableReasoning is not false;
     }
 
     private static object BuildResponsesContent(
@@ -617,7 +479,7 @@ public sealed class AiService
         return $"data:{image.MediaType};base64,{Convert.ToBase64String(image.Bytes)}";
     }
 
-    private static AiResult ParseChatCompletions(string payload, TimeSpan elapsed)
+    private static AiResult ParseChatCompletions(string payload)
     {
         var chatResponse = JsonSerializer.Deserialize<ChatResponse>(payload, JsonDefaults.Compact);
         var message = chatResponse?.Choices?.FirstOrDefault()?.Message;
@@ -625,17 +487,15 @@ public sealed class AiService
         var reasoning = message?.ReasoningContent?.Trim();
         return new AiResult(
             string.IsNullOrWhiteSpace(content) ? "模型没有返回文本内容。" : content,
-            string.IsNullOrWhiteSpace(reasoning) ? null : reasoning,
-            chatResponse?.Usage?.ToTokenUsage(),
-            elapsed);
+            string.IsNullOrWhiteSpace(reasoning) ? null : reasoning);
     }
 
-    private static AiResult ParseResponses(string payload, TimeSpan elapsed)
+    private static AiResult ParseResponses(string payload)
     {
         var response = JsonSerializer.Deserialize<ResponsesEnvelope>(payload, JsonDefaults.Compact);
         if (response?.Output is null || response.Output.Count == 0)
         {
-            return new AiResult("模型没有返回文本内容。", null, response?.Usage?.ToTokenUsage(), elapsed);
+            return new AiResult("模型没有返回文本内容。");
         }
 
         var answerParts = response.Output
@@ -663,9 +523,7 @@ public sealed class AiService
             answer,
             reasoningParts.Length == 0
                 ? null
-                : string.Join(Environment.NewLine + Environment.NewLine, reasoningParts),
-            response.Usage?.ToTokenUsage(),
-            elapsed);
+                : string.Join(Environment.NewLine + Environment.NewLine, reasoningParts));
     }
 
     private static string BuildEndpoint(string baseUri, ApiProtocol protocol)
@@ -722,35 +580,11 @@ public sealed class AiService
         string Content,
         [property: JsonPropertyName("reasoning_content")] string? ReasoningContent = null);
 
-    private sealed record ChatResponse(List<ChatChoice>? Choices, ChatUsage? Usage);
-
-    private sealed record ChatUsage(
-        [property: JsonPropertyName("prompt_tokens")] int? PromptTokens,
-        [property: JsonPropertyName("completion_tokens")] int? CompletionTokens)
-    {
-        public TokenUsage? ToTokenUsage()
-        {
-            var prompt = PromptTokens ?? 0;
-            var completion = CompletionTokens ?? 0;
-            return prompt == 0 && completion == 0 ? null : new TokenUsage(prompt, completion);
-        }
-    }
+    private sealed record ChatResponse(List<ChatChoice>? Choices);
 
     private sealed record ChatChoice(ChatMessage Message);
 
-    private sealed record ResponsesEnvelope(List<ResponseOutputItem>? Output, ResponsesUsage? Usage);
-
-    private sealed record ResponsesUsage(
-        [property: JsonPropertyName("input_tokens")] int? InputTokens,
-        [property: JsonPropertyName("output_tokens")] int? OutputTokens)
-    {
-        public TokenUsage? ToTokenUsage()
-        {
-            var input = InputTokens ?? 0;
-            var output = OutputTokens ?? 0;
-            return input == 0 && output == 0 ? null : new TokenUsage(input, output);
-        }
-    }
+    private sealed record ResponsesEnvelope(List<ResponseOutputItem>? Output);
 
     private sealed record ResponseOutputItem(
         string? Type,
