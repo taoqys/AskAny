@@ -22,6 +22,7 @@ public partial class MainWindow : Window
     private readonly AiService _aiService;
     private readonly SearchService _searchService;
     private readonly HistoryService _historyService;
+    private readonly ModelCatalogService _modelCatalogService;
     private List<FunctionOption> _functions = FunctionCatalog.CreateDefaultFunctions();
 
     private AppConfig _config = new();
@@ -33,17 +34,53 @@ public partial class MainWindow : Window
     private bool _isRunning;
     private bool _allowClose;
     private bool _suppressDeactivateHide;
-    private bool _isRefreshingModels;
     private bool _isFocusingPrompt;
     private bool _isFollowUpInput;
     private bool _isCapturingScreenshot;
     private string _lastAnswer = string.Empty;
 
+    // 流式渲染：读流在线程池上跑，只往缓冲区追加；界面按固定间隔统一重排。
+    // 一栏一个 StreamTarget —— 单模型只用 _primaryStream，对比模式再启用 _compareStream。
+    private readonly object _streamGate = new();
+    private readonly StreamTarget _primaryStream = new();
+    private readonly StreamTarget _compareStream = new();
+    private DispatcherTimer _streamRenderTimer = null!;
+
+    // 双模型对比：右侧那一栏的模型与本次耗时。
+    private ModelChoice? _compareChoice;
+    private bool _compareMode;
+    private bool _applyingCompareMode;
+    private readonly System.Diagnostics.Stopwatch _compareStopwatch = new();
+
+    private sealed class StreamTarget
+    {
+        public StringBuilder Content { get; } = new();
+
+        public StringBuilder Reasoning { get; } = new();
+
+        public bool Dirty { get; set; }
+    }
+
+    // 当前进行中请求的取消源：Esc 用它中断。
+    private CancellationTokenSource? _requestCancellation;
+
+    // 用户取消与「请求超时」都是 OperationCanceledException，必须区分。
+    // 注意：内层 finally 会在异常继续上抛之前把 _requestCancellation 置空，
+    // 所以不能在 catch 过滤器里读它，只能提前把结论记下来。
+    private bool _lastRequestCancelledByUser;
+
+    // 多轮上下文上限：约 6 轮问答。字数预算按模型真实上下文长度动态计算（见下）。
+    private const int MaxConversationTurns = 12;
+    private const int DefaultConversationCharacters = 24_000;
+    private const int MinimumConversationCharacters = 4_000;
+    private const int MaximumConversationCharacters = 120_000;
+
     public MainWindow(
         ConfigService configService,
         AiService aiService,
         SearchService searchService,
-        HistoryService historyService)
+        HistoryService historyService,
+        ModelCatalogService modelCatalogService)
     {
         InitializeComponent();
 
@@ -51,17 +88,42 @@ public partial class MainWindow : Window
         _aiService = aiService;
         _searchService = searchService;
         _historyService = historyService;
+        _modelCatalogService = modelCatalogService;
 
         FunctionList.ItemsSource = _functions;
         FunctionList.SelectedIndex = 0;
         AttachmentItems.ItemsSource = _pendingAttachments;
         Loaded += MainWindow_Loaded;
         Closing += MainWindow_Closing;
+
+        _streamRenderTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(120)
+        };
+        _streamRenderTimer.Tick += (_, _) => RenderStreamingDraft();
     }
+
+    // 截图预览要等初次加载完成再渲染，否则截到的是「加载前」状态。
+    private readonly TaskCompletionSource _initialLoadCompletion =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public Task InitialLoadCompleted => _initialLoadCompletion.Task;
 
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
-        await LoadConfigurationAsync();
+        try
+        {
+            await LoadConfigurationAsync();
+        }
+        catch (Exception exception)
+        {
+            // 配置读取失败不该弹模态框挡住界面，记日志即可。
+            ErrorLog.Write("加载配置", exception);
+        }
+        finally
+        {
+            _initialLoadCompletion.TrySetResult();
+        }
     }
 
     private async Task LoadConfigurationAsync()
@@ -77,7 +139,12 @@ public partial class MainWindow : Window
         RefreshModelChoices();
 
         Topmost = _config.KeepWindowOnTop;
-        UpdatePinButton();
+
+        // 全局手势的按键映射来自配置，配置一变就让 App 重新套用（不必重启）。
+        if (Application.Current is App app)
+        {
+            app.ApplyHotkeyConfig(_config);
+        }
     }
 
     public void ShowFromHotkey(string? selectedText = null)
@@ -148,13 +215,86 @@ public partial class MainWindow : Window
         Application.Current.Shutdown();
     }
 
+    // 截图预览用（与 SettingsWindow.PreviewTabIndex 同一思路）：让 CI 能截到
+    // 选中「联网检索」时的界面，否则来源切换条永远没机会出现在截图里。
+    public int PreviewFunctionIndex
+    {
+        set
+        {
+            if (_functions.Count == 0)
+            {
+                return;
+            }
+
+            FunctionList.SelectedIndex = Math.Clamp(value, 0, _functions.Count - 1);
+            FunctionList.ScrollIntoView(FunctionList.SelectedItem);
+            RefreshSourceStrip();
+        }
+    }
+
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Escape)
         {
-            Hide();
+            // 请求进行中按 Esc = 取消请求（而不是把窗口藏起来、让请求继续跑并继续计费）。
+            // 空闲时仍然是隐藏窗口，保持原有习惯。
+            if (_isRunning && _requestCancellation is { } cancellation)
+            {
+                StatusText.Text = "正在取消…";
+                cancellation.Cancel();
+            }
+            else
+            {
+                Hide();
+            }
+
             e.Handled = true;
             return;
+        }
+
+        // Ctrl+D 切换双模型对比（左右分屏）。
+        if (e.Key == Key.D && Keyboard.Modifiers.HasFlag(ModifierKeys.Control))
+        {
+            ApplyCompareMode(!_compareMode, save: true);
+            e.Handled = true;
+            return;
+        }
+
+        // Ctrl+N 开始新话题：清空上下文，但仍然是「即用即走」，不做会话列表。
+        if (e.Key == Key.N && Keyboard.Modifiers.HasFlag(ModifierKeys.Control))
+        {
+            StartNewTopic();
+            e.Handled = true;
+            return;
+        }
+
+        // PgUp / PgDn 循环切换来源：不用记数字映射，两个大键盲按也能命中。
+        // 仅在来源条可见（选中检索类功能）时接管，否则交还给列表滚动。
+        if ((e.Key is Key.PageUp or Key.PageDown) &&
+            SourceStrip.Visibility == Visibility.Visible)
+        {
+            CycleSearchBackend(e.Key == Key.PageDown ? 1 : -1);
+            e.Handled = true;
+            return;
+        }
+
+        // Alt+1/2/3 直接切到指定来源。按着 Alt 时 WPF 把按键放在 SystemKey 上、
+        // 而 Key 只会是 Key.System，所以这里必须读 SystemKey，否则永远匹配不上。
+        if (e.Key == Key.System && Keyboard.Modifiers.HasFlag(ModifierKeys.Alt))
+        {
+            var source = e.SystemKey switch
+            {
+                Key.D1 or Key.NumPad1 => SearchBackend.TavilyGeneral,
+                Key.D2 or Key.NumPad2 => SearchBackend.TavilyNews,
+                Key.D3 or Key.NumPad3 => SearchBackend.Zhihu,
+                _ => SearchBackend.None
+            };
+
+            if (source != SearchBackend.None && TrySetSearchBackend(source))
+            {
+                e.Handled = true;
+                return;
+            }
         }
 
         if (e.Key == Key.V &&
@@ -173,7 +313,7 @@ public partial class MainWindow : Window
             Keyboard.Modifiers.HasFlag(ModifierKeys.Shift))
         {
             e.Handled = true;
-            _ = CaptureRegionAsync();
+            SafeTask.Run(() => CaptureRegionAsync(), "区域截图", message => StatusText.Text = message);
             return;
         }
 
@@ -190,8 +330,7 @@ public partial class MainWindow : Window
             {
                 if (_isFollowUpInput)
                 {
-                    CommitModelSelection();
-                    _ = ExecuteFollowUpAsync();
+                                _ = ExecuteFollowUpAsync();
                 }
                 else
                 {
@@ -229,8 +368,7 @@ public partial class MainWindow : Window
         {
             if (PromptEditorBorder.Visibility == Visibility.Visible)
             {
-                CommitModelSelection();
-                _ = ExecuteSelectedAsync();
+                        SafeTask.Run(() => ExecuteSelectedAsync(), "执行请求", message => StatusText.Text = message);
             }
 
             e.Handled = true;
@@ -524,16 +662,34 @@ public partial class MainWindow : Window
         IReadOnlyList<ImageAttachment> images)
     {
         _isRunning = true;
+        _lastRequestCancelledByUser = false;
         BusyProgress.Visibility = Visibility.Visible;
         ResponsePanel.Visibility = Visibility.Visible;
         FunctionList.Visibility = Visibility.Collapsed;
         SetResponsePromptDisplay(prompt, images.Count);
-        ResponseModeText.Text = $"{option.Name} · {provider.Name} / {provider.SelectedModel}";
+        ResponseModeText.Text = _compareMode
+            ? $"{option.Name} · 双模型对比"
+            : $"{option.Name} · {provider.Name} / {provider.SelectedModel}";
         ResponseMetaText.Text = "正在准备…";
+        if (_compareMode)
+        {
+            PrimaryModelText.Text = $"{provider.Name} · {provider.SelectedModel}";
+            PrimaryMetaText.Text = "生成中…";
+            CompareModelText.Text = _compareChoice is null
+                ? "未选择"
+                : $"{_compareChoice.Provider.Name} · {_compareChoice.Model}";
+            CompareMetaText.Text = "等待中…";
+            ResetStream(_compareStream);
+            SetCompareMarkdown("正在生成回答…", null);
+        }
+
         SetOutputMarkdown(
-            option.Mode is WorkflowMode.TrackNews or WorkflowMode.ExplainOnline
-                ? "正在检索网络资料…"
-                : "正在生成回答…",
+            option.SearchBackend switch
+            {
+                SearchBackend.Zhihu => "正在检索知乎…",
+                SearchBackend.None => "正在生成回答…",
+                _ => "正在检索网络资料…"
+            },
             null);
         StatusText.Text = "正在执行";
 
@@ -542,38 +698,45 @@ public partial class MainWindow : Window
 
         try
         {
-            if (option.Mode is WorkflowMode.TrackNews or WorkflowMode.ExplainOnline)
+            // 检索与否完全由 SearchBackend 决定，不再看 Mode：
+            // 「联网检索」把三个来源合并成一项后，Mode 只负责提示词与是否推理。
+            if (option.SearchBackend != SearchBackend.None)
             {
-                var tavilyKey = ConfigService.Unprotect(_config.TavilyApiKeyProtected);
-                search = await _searchService.SearchAsync(
-                    prompt,
-                    option.Mode == WorkflowMode.TrackNews,
-                    tavilyKey);
-
+                search = await SearchByBackendAsync(option.SearchBackend, prompt);
                 ResponseMetaText.Text = $"已检索 {search.Sources.Count} 条资料，正在整理…";
                 SetOutputMarkdown("正在结合检索资料生成回答…", null);
             }
 
-            var result = await _aiService.ExecuteAsync(
-                option,
-                prompt,
-                provider,
-                ConfigService.Unprotect(provider.ApiKeyProtected),
-                search,
-                images,
-                _conversation.ToArray());
+            var result = _compareMode && _compareChoice is not null
+                ? await ExecuteCompareAsync(option, prompt, provider, search, images)
+                : await ExecuteWithStreamingAsync(option, prompt, provider, search, images);
 
             var displayAnswer = AppendSources(result.Answer, search);
             var reasoning = option.Mode == WorkflowMode.Think ? result.Reasoning : null;
             _lastAnswer = displayAnswer;
             SetOutputMarkdown(displayAnswer, reasoning);
-            _conversation.Add(new ConversationTurn("user", prompt, images));
+            // 不把图片放进会话：历史轮次不再重发图片（见 AiService 的说明），
+            // 存着只会白占内存。
+            _conversation.Add(new ConversationTurn("user", prompt));
             _conversation.Add(new ConversationTurn("assistant", result.Answer));
+            TrimConversation();
             stopwatch.Stop();
             var sourceText = search is null ? string.Empty : $"，{search.Sources.Count} 条来源";
             ResponseMetaText.Text =
                 $"{stopwatch.Elapsed.TotalSeconds:F1} 秒{sourceText} · Enter 追问 · ← 返回";
+
+            if (_compareMode)
+            {
+                PrimaryMetaText.Text = $"{stopwatch.Elapsed.TotalSeconds:F1} 秒";
+            }
             StatusText.Text = "执行完成";
+
+            // 首轮提问时才确定话题 id 与标题，避免空话题也占一个 id。
+            if (string.IsNullOrWhiteSpace(_topicId))
+            {
+                _topicId = Guid.NewGuid().ToString("N");
+                _topicTitle = BuildTopicTitle(prompt);
+            }
 
             await _historyService.AddAsync(new HistoryEntry
             {
@@ -586,12 +749,22 @@ public partial class MainWindow : Window
                 Response = displayAnswer,
                 Reasoning = result.Reasoning ?? string.Empty,
                 ImageCount = images.Count,
-                SourceCount = search?.Sources.Count ?? 0
+                SourceCount = search?.Sources.Count ?? 0,
+                TopicId = _topicId,
+                TopicTitle = _topicTitle
             });
         }
-        catch (Exception exception) when (
-            exception is HttpRequestException or TaskCanceledException or InvalidOperationException)
+        catch (OperationCanceledException) when (_lastRequestCancelledByUser)
         {
+            _lastAnswer = "已取消";
+            SetOutputMarkdown("## 已取消\n\n请求已取消。", null);
+            ResponseMetaText.Text = "已取消";
+            StatusText.Text = "已取消";
+        }
+        catch (Exception exception)
+        {
+            // 不按异常类型过滤：畸形地址（UriFormatException）或返回 HTML（JsonException）
+            // 原本会漏出这个 catch，用户看不到任何提示，界面停在「正在生成回答…」。
             var error = exception is TaskCanceledException
                 ? "请求超时，请稍后重试。"
                 : exception.Message;
@@ -607,12 +780,498 @@ public partial class MainWindow : Window
         }
     }
 
+    private Task<SearchPacket> SearchByBackendAsync(SearchBackend source, string prompt)
+    {
+        if (source == SearchBackend.Zhihu)
+        {
+            return _searchService.SearchZhihuAsync(
+                prompt,
+                ConfigService.Unprotect(_config.ZhihuAccessSecretProtected));
+        }
+
+        return _searchService.SearchAsync(
+            prompt,
+            source == SearchBackend.TavilyNews,
+            ConfigService.Unprotect(_config.TavilyApiKeyProtected));
+    }
+
+    private static bool IsSearchFunction(FunctionOption function)
+    {
+        return function.Mode == WorkflowMode.SearchNetwork ||
+               function.SearchBackend != SearchBackend.None;
+    }
+
+    // 只有选中检索类功能时才显示来源切换条；其余功能没有可切换的来源。
+    private void RefreshSourceStrip()
+    {
+        if (FunctionList.SelectedItem is not FunctionOption option || !IsSearchFunction(option))
+        {
+            SourceStrip.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        SourceStrip.Visibility = Visibility.Visible;
+        ApplySourceChip(SourceGeneralChip, option.SearchBackend == SearchBackend.TavilyGeneral);
+        ApplySourceChip(SourceNewsChip, option.SearchBackend == SearchBackend.TavilyNews);
+        ApplySourceChip(SourceZhihuChip, option.SearchBackend == SearchBackend.Zhihu);
+    }
+
+    private void ApplySourceChip(Button chip, bool isActive)
+    {
+        chip.Background = isActive
+            ? (Brush)FindResource("AccentSoftBrush")
+            : Brushes.Transparent;
+        chip.Foreground = isActive
+            ? (Brush)FindResource("AccentBrush")
+            : (Brush)FindResource("MutedBrush");
+        chip.FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal;
+    }
+
+    private void SourceChip_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string tag } &&
+            Enum.TryParse<SearchBackend>(tag, out var source))
+        {
+            TrySetSearchBackend(source);
+        }
+    }
+
+    // 来源固定顺序循环，PgUp / PgDn 用；顺序与来源条上从左到右一致。
+    private static readonly SearchBackend[] SearchBackendCycle =
+    [
+        SearchBackend.TavilyGeneral,
+        SearchBackend.TavilyNews,
+        SearchBackend.Zhihu
+    ];
+
+    private void CycleSearchBackend(int offset)
+    {
+        if (FunctionList.SelectedItem is not FunctionOption option || !IsSearchFunction(option))
+        {
+            return;
+        }
+
+        var current = Array.IndexOf(SearchBackendCycle, option.SearchBackend);
+        var next = current < 0
+            ? 0
+            : ((current + offset) % SearchBackendCycle.Length + SearchBackendCycle.Length)
+              % SearchBackendCycle.Length;
+        TrySetSearchBackend(SearchBackendCycle[next]);
+    }
+
+    private bool TrySetSearchBackend(SearchBackend source)
+    {
+        if (FunctionList.SelectedItem is not FunctionOption option || !IsSearchFunction(option))
+        {
+            return false;
+        }
+
+        if (option.SearchBackend == source)
+        {
+            return true;
+        }
+
+        option.SearchBackend = source;
+        RefreshSourceStrip();
+
+        // _functions 是 _config.Functions 的编辑副本，改动必须同步回配置才会持久化。
+        _config.Functions = _functions.Select(function => function.Clone()).ToList();
+        SaveConfigInBackground();
+        return true;
+    }
+
+    // 模型切换等操作后要落盘，但保存失败必须让用户看见 —— 否则会以为设置已经生效。
+    private void SaveConfigInBackground()
+    {
+        SafeTask.Run(
+            () => _configService.SaveAsync(_config),
+            "保存配置",
+            message => StatusText.Text = message);
+    }
+
+    // 流式：读流放在线程池上，分片只往缓冲区里追加；渲染交给定时器节流。
+    // 每个分片都重排一次 Markdown 会把界面拖垮，所以按固定间隔统一渲染。
+    //
+    // 单模型和双模型对比共用这一套：一个「栏」就是一个 StreamTarget，
+    // 两条流各写各的缓冲区，渲染时一次读回两份。
+    private async Task<AiResult> ExecuteWithStreamingAsync(
+        FunctionOption option,
+        string prompt,
+        ProviderConfig provider,
+        SearchPacket? search,
+        IReadOnlyList<ImageAttachment> images)
+    {
+        var apiKey = ConfigService.Unprotect(provider.ApiKeyProtected);
+        var conversation = _conversation.ToArray();
+
+        using var cancellation = new CancellationTokenSource();
+        _requestCancellation = cancellation;
+        ResetStream(_primaryStream);
+        StartStreamTimer();
+
+        try
+        {
+            return await RunPaneAsync(
+                _primaryStream, option, provider, apiKey, prompt, search, images, conversation,
+                cancellation.Token);
+        }
+        finally
+        {
+            StopStreamTimer();
+            _lastRequestCancelledByUser = cancellation.IsCancellationRequested;
+            _requestCancellation = null;
+        }
+    }
+
+    // 双模型对比：同一个问题、同一份检索资料，同时问两个模型，各写自己那一栏。
+    // 检索只做一次（两个模型看到同样的资料才可比），右侧答案只展示、不写历史。
+    private async Task<AiResult> ExecuteCompareAsync(
+        FunctionOption option,
+        string prompt,
+        ProviderConfig provider,
+        SearchPacket? search,
+        IReadOnlyList<ImageAttachment> images)
+    {
+        var compareChoice = _compareChoice!;
+        var apiKey = ConfigService.Unprotect(provider.ApiKeyProtected);
+        var compareKey = ConfigService.Unprotect(compareChoice.Provider.ApiKeyProtected);
+        var conversation = _conversation.ToArray();
+
+        using var cancellation = new CancellationTokenSource();
+        _requestCancellation = cancellation;
+        ResetStream(_primaryStream);
+        ResetStream(_compareStream);
+        CompareBusyProgress.Visibility = Visibility.Visible;
+        _compareStopwatch.Restart();
+        StartStreamTimer();
+
+        try
+        {
+            var primaryTask = RunPaneAsync(
+                _primaryStream, option, provider, apiKey, prompt, search, images, conversation,
+                cancellation.Token);
+            var compareTask = RunPaneAsync(
+                _compareStream, option, compareChoice.Provider, compareKey, prompt, search, images,
+                conversation, cancellation.Token);
+
+            // 两边都要等完：一侧失败不该让另一侧的结果消失。
+            AiResult? primary = null;
+            string? primaryError = null;
+            AiResult? compare = null;
+            string? compareError = null;
+            OperationCanceledException? cancellationException = null;
+
+            try
+            {
+                primary = await primaryTask;
+            }
+            catch (OperationCanceledException exception)
+            {
+                cancellationException = exception;
+            }
+            catch (Exception exception)
+            {
+                primaryError = exception.Message;
+            }
+
+            try
+            {
+                compare = await compareTask;
+            }
+            catch (OperationCanceledException exception)
+            {
+                cancellationException ??= exception;
+            }
+            catch (Exception exception)
+            {
+                compareError = exception.Message;
+            }
+
+            var compareElapsed = _compareStopwatch.Elapsed;
+            if (compare is not null)
+            {
+                SetCompareMarkdown(AppendSources(compare.Answer, search), null);
+                CompareMetaText.Text = $"完成 · {compareElapsed.TotalSeconds:F1} 秒";
+            }
+            else if (compareError is not null)
+            {
+                SetCompareMarkdown("## 对比失败\n\n" + compareError, null);
+                CompareMetaText.Text = "对比失败";
+            }
+            else
+            {
+                SetCompareMarkdown("## 已取消\n\n请求已取消。", null);
+                CompareMetaText.Text = "已取消";
+            }
+
+            if (cancellationException is not null)
+            {
+                throw cancellationException;
+            }
+
+            if (primaryError is not null)
+            {
+                throw new InvalidOperationException(primaryError);
+            }
+
+            return primary!;
+        }
+        finally
+        {
+            StopStreamTimer();
+            CompareBusyProgress.Visibility = Visibility.Collapsed;
+            _lastRequestCancelledByUser = cancellation.IsCancellationRequested;
+            _requestCancellation = null;
+        }
+    }
+
+    // 跑一个回答栏：先流式，失败退回非流式。取消原样上抛，由调用方区分「取消/超时」。
+    private async Task<AiResult> RunPaneAsync(
+        StreamTarget target,
+        FunctionOption option,
+        ProviderConfig provider,
+        string apiKey,
+        string prompt,
+        SearchPacket? search,
+        IReadOnlyList<ImageAttachment> images,
+        IReadOnlyList<ConversationTurn> conversation,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await Task.Run(() => _aiService.ExecuteStreamingAsync(
+                option,
+                prompt,
+                provider,
+                apiKey,
+                search,
+                images,
+                conversation,
+                (content, reasoning) => AppendDelta(target, content, reasoning),
+                cancellationToken));
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            // 不同提供商/代理对 SSE 的支持程度不一致，流式失败必须退回非流式，
+            // 否则「支持流式」本身会变成新的失败点。
+            ErrorLog.Write("流式请求失败，回退到非流式", exception);
+            ResetStream(target);
+
+            return await _aiService.ExecuteAsync(
+                option, prompt, provider, apiKey, search, images, conversation, cancellationToken);
+        }
+    }
+
+    // 在线程池线程上被调用，只做追加，不碰任何界面对象。
+    private void AppendDelta(StreamTarget target, string content, string reasoning)
+    {
+        lock (_streamGate)
+        {
+            if (content.Length > 0)
+            {
+                target.Content.Append(content);
+            }
+
+            if (reasoning.Length > 0)
+            {
+                target.Reasoning.Append(reasoning);
+            }
+
+            target.Dirty = true;
+        }
+    }
+
+    private void ResetStream(StreamTarget target)
+    {
+        lock (_streamGate)
+        {
+            target.Content.Clear();
+            target.Reasoning.Clear();
+            target.Dirty = false;
+        }
+    }
+
+    private void StartStreamTimer()
+    {
+        _streamRenderTimer.Start();
+    }
+
+    private void StopStreamTimer()
+    {
+        _streamRenderTimer.Stop();
+    }
+
+    private void RenderStreamingDraft()
+    {
+        string? primaryContent = null;
+        string? primaryReasoning = null;
+        string? compareContent = null;
+        string? compareReasoning = null;
+
+        lock (_streamGate)
+        {
+            if (_primaryStream.Dirty)
+            {
+                _primaryStream.Dirty = false;
+                primaryContent = _primaryStream.Content.ToString();
+                primaryReasoning = _primaryStream.Reasoning.ToString();
+            }
+
+            if (_compareStream.Dirty)
+            {
+                _compareStream.Dirty = false;
+                compareContent = _compareStream.Content.ToString();
+                compareReasoning = _compareStream.Reasoning.ToString();
+            }
+        }
+
+        if (primaryContent is not null)
+        {
+            ResponseMetaText.Text = $"正在生成… {primaryContent.Length} 字";
+            SetOutputMarkdown(
+                primaryContent.Length == 0 ? "正在生成回答…" : primaryContent,
+                string.IsNullOrEmpty(primaryReasoning) ? null : primaryReasoning);
+            // 生成过程中让视线跟着最新内容走；完成后 SetOutputMarkdown 会回到开头。
+            OutputRichText.ScrollToEnd();
+        }
+
+        if (compareContent is not null)
+        {
+            CompareMetaText.Text = $"正在生成… {compareContent.Length} 字";
+            SetCompareMarkdown(
+                compareContent.Length == 0
+                    ? (string.IsNullOrEmpty(compareReasoning) ? "正在生成回答…" : "正在思考…")
+                    : compareContent,
+                null);
+            CompareRichText.ScrollToEnd();
+        }
+    }
+
+    private void SetCompareMarkdown(string markdown, string? reasoning)
+    {
+        CompareRichText.Document = MarkdownRenderer.Render(markdown);
+        CompareRichText.ScrollToHome();
+    }
+    // 多轮上下文不能无限增长：token 线性上涨，迟早撞上下文上限或超时。
+    // 按轮数与总字数双重限制，并且保证裁剪后第一条是 user ——
+    // 从中间截断会让某轮 assistant 没有对应的提问，部分提供商会直接拒绝这种序列。
+    private void TrimConversation()
+    {
+        while (_conversation.Count > MaxConversationTurns)
+        {
+            _conversation.RemoveAt(0);
+        }
+
+        var budget = CurrentConversationCharacterBudget();
+        while (_conversation.Count > 2 &&
+               _conversation.Sum(turn => turn.Content.Length) > budget)
+        {
+            _conversation.RemoveAt(0);
+        }
+
+        while (_conversation.Count > 0 && _conversation[0].Role != "user")
+        {
+            _conversation.RemoveAt(0);
+        }
+    }
+
+    // 按当前模型的真实上下文长度决定历史预算：小上下文模型别撑爆，大上下文模型别白白浪费。
+    // 字符数按「1 字符 ≈ 1 token」保守估算（中文实际略低于 1），只把 40% 上下文留给历史。
+    private int CurrentConversationCharacterBudget()
+    {
+        var capability = ModelCapabilities.Infer(_currentProvider?.SelectedModel ?? string.Empty);
+
+        if (capability.ContextTokens is not { } tokens || tokens <= 0)
+        {
+            return DefaultConversationCharacters;
+        }
+
+        return Math.Clamp((int)(tokens * 0.4), MinimumConversationCharacters, MaximumConversationCharacters);
+    }
+
+    // 话题：一次连续追问算一个话题。不做成会话列表 —— AskAny 的核心仍是
+    // 「双击即用」的一次性提问，话题只用来把多轮上下文与历史串起来。
+    private string _topicId = string.Empty;
+    private string _topicTitle = string.Empty;
+
+    // Ctrl+N：开始新话题（清空上下文），回到功能列表。
+    private void StartNewTopic()
+    {
+        _conversation.Clear();
+        _topicId = string.Empty;
+        _topicTitle = string.Empty;
+
+        ResetForNewRequest();
+        ResponsePanel.Visibility = Visibility.Collapsed;
+        FunctionList.Visibility = Visibility.Visible;
+        FunctionList.SelectedIndex = 0;
+
+        StatusText.Text = "已开始新话题";
+    }
+
+    // 历史里「继续该话题」：把该话题的历史问答按时间顺序还原成对话上下文，
+    // 这样追问时模型能看到之前的内容，而不是从零开始。
+    private async Task RestoreTopicContextAsync(string topicId, string prompt)
+    {
+        if (string.IsNullOrWhiteSpace(topicId))
+        {
+            return;
+        }
+
+        var entries = await _historyService.LoadAsync();
+        var topicEntries = entries
+            .Where(entry => entry.TopicId.Equals(topicId, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(entry => entry.Timestamp)
+            .ToList();
+
+        if (topicEntries.Count == 0)
+        {
+            return;
+        }
+
+        _conversation.Clear();
+        var restored = 0;
+        foreach (var entry in topicEntries)
+        {
+            if (string.IsNullOrWhiteSpace(entry.Prompt))
+            {
+                continue;
+            }
+
+            _conversation.Add(new ConversationTurn("user", entry.Prompt));
+            restored++;
+
+            if (!string.IsNullOrWhiteSpace(entry.Response))
+            {
+                _conversation.Add(new ConversationTurn("assistant", entry.Response));
+            }
+        }
+
+        TrimConversation();
+
+        _topicId = topicId;
+        _topicTitle = topicEntries[0].TopicTitle;
+        StatusText.Text = $"已恢复话题上下文（{restored} 轮），可直接追问";
+    }
+
+    // 话题标题取首条提问的第一行，压到 24 个字以内，够在历史里认出是哪段对话。
+    private static string BuildTopicTitle(string prompt)
+    {
+        var firstLine = prompt.ReplaceLineEndings("\n")
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault()?.Trim() ?? "新话题";
+
+        return firstLine.Length <= 24 ? firstLine : firstLine[..24] + "…";
+    }
+
     private void SetOutputMarkdown(string markdown, string? reasoning)
     {
         OutputRichText.Document = MarkdownRenderer.Render(markdown);
         OutputRichText.ScrollToHome();
 
-        if (string.IsNullOrWhiteSpace(reasoning))
+        // 对比模式下左右两栏都是完整回答，跨栏的「思考过程」展开器只会让人搞不清
+        // 它属于哪个模型，索性不显示。
+        if (string.IsNullOrWhiteSpace(reasoning) || _compareMode)
         {
             ThinkingRichText.Document = MarkdownRenderer.Render(string.Empty);
             ThinkingExpander.Visibility = Visibility.Collapsed;
@@ -641,12 +1300,10 @@ public partial class MainWindow : Window
         for (var index = 0; index < search.Sources.Count; index++)
         {
             var source = search.Sources[index];
-            var title = source.Title
-                .Replace("[", "\\[", StringComparison.Ordinal)
-                .Replace("]", "\\]", StringComparison.Ordinal);
+            var title = SanitizeSourceTitle(source.Title);
             var label = string.IsNullOrWhiteSpace(source.Url)
                 ? title
-                : $"[{title}]({source.Url})";
+                : $"[{title}](<{source.Url}>)";
             builder.Append(index + 1)
                 .Append(". ")
                 .Append(label);
@@ -660,6 +1317,26 @@ public partial class MainWindow : Window
         }
 
         return builder.ToString().TrimEnd();
+    }
+
+    // 来源标题直接来自检索结果，可能含换行、方括号、井号。
+    // 换行会让标题跑出列表项、井号在行首会变成标题，都必须清掉；
+    // 链接地址则用尖括号包裹，否则地址里出现 ) 会提前截断链接。
+    private static string SanitizeSourceTitle(string title)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return "未命名来源";
+        }
+
+        var flattened = title.ReplaceLineEndings(" ").Trim();
+
+        return flattened
+            .Replace("\\", "\\\\", StringComparison.Ordinal)
+            .Replace("[", "\\[", StringComparison.Ordinal)
+            .Replace("]", "\\]", StringComparison.Ordinal)
+            .TrimStart('#')
+            .Trim();
     }
 
     private void PromptBox_TextChanged(object sender, TextChangedEventArgs e)
@@ -911,91 +1588,286 @@ public partial class MainWindow : Window
         if (FunctionList.SelectedItem is FunctionOption option)
         {
             StatusText.Text = $"已选择：{option.Name}，Enter 执行";
+
+            // 能力表能告诉我们「当前模型是否支持推理」。选到「深度思考」但模型不支持时
+            // 提前说清楚，免得用户以为它真在深思。
+            if (_currentProvider is { } provider && !string.IsNullOrWhiteSpace(provider.SelectedModel))
+            {
+                var capability = ModelCapabilities.Infer(provider.SelectedModel);
+
+                if (option.Mode == WorkflowMode.Think && !capability.SupportsReasoning)
+                {
+                    StatusText.Text = $"已选择：{option.Name}（当前模型可能不支持推理）";
+                }
+                else if (option.Mode == WorkflowMode.Answer && capability.CanDisableReasoning == false)
+                {
+                    // 这类模型关不掉思考：普通回答也会先思考，耗时会长一些。
+                    StatusText.Text = $"已选择：{option.Name}（该模型始终思考，可能较慢）";
+                }
+            }
         }
+
+        RefreshSourceStrip();
     }
 
-    private void ModelComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    // 点击模型 tab 切换。视觉上的「选中」由重建 tab 列表实现（模型数量很少，重建很便宜）。
+    private void ModelTab_Click(object sender, MouseButtonEventArgs e)
     {
-        if (_isRefreshingModels || ModelComboBox.SelectedItem is not ModelChoice choice)
+        if (sender is FrameworkElement { Tag: ModelTabItem item })
         {
-            return;
+            ApplyModelChoice(item.Choice);
+            e.Handled = true;
         }
-
-        ApplyModelChoice(choice);
-    }
-
-    private void ModelComboBox_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
-    {
-        CommitModelSelection();
-    }
-
-    private void CommitModelSelection()
-    {
-        var typedValue = ModelComboBox.Text.Trim();
-        if (string.IsNullOrWhiteSpace(typedValue))
-        {
-            return;
-        }
-
-        var selectedChoice = _modelChoices.FirstOrDefault(choice =>
-            choice.DisplayName.Equals(typedValue, StringComparison.OrdinalIgnoreCase) ||
-            choice.Model.Equals(typedValue, StringComparison.OrdinalIgnoreCase));
-        if (selectedChoice is not null)
-        {
-            ModelComboBox.SelectedItem = selectedChoice;
-            ApplyModelChoice(selectedChoice);
-            return;
-        }
-
-        var provider = _currentProvider ?? _config.Providers.FirstOrDefault();
-        if (provider is null)
-        {
-            return;
-        }
-
-        if (!provider.Models.Contains(typedValue, StringComparer.OrdinalIgnoreCase))
-        {
-            provider.Models.Add(typedValue);
-        }
-
-        _currentProvider = provider;
-        provider.SelectedModel = typedValue;
-        _config.SelectedProviderId = provider.Id;
-        RefreshModelChoices();
-        _ = _configService.SaveAsync(_config);
     }
 
     private void RefreshModelChoices()
     {
-        _isRefreshingModels = true;
+        // 只列「已启用」的模型：设置里没勾选的模型不出现在主界面。
+        _modelChoices = _config.Providers
+            .SelectMany(provider => provider.EffectiveModels()
+                .Select(model => new ModelChoice(provider, model)))
+            .ToList();
+
+        var preferred = _modelChoices.FirstOrDefault(choice =>
+                            choice.Provider.Id == _config.SelectedProviderId &&
+                            choice.Model.Equals(
+                                choice.Provider.SelectedModel,
+                                StringComparison.OrdinalIgnoreCase))
+                        ?? _modelChoices.FirstOrDefault();
+
+        _currentProvider = preferred?.Provider ?? _config.Providers.FirstOrDefault();
+
+        // 同一模型名出现在多个提供商下时，tab 上补提供商名，否则只显示模型名。
+        var duplicatedModels = _modelChoices
+            .GroupBy(choice => choice.Model, StringComparer.OrdinalIgnoreCase)
+            .Where(group => group.Select(choice => choice.Provider.Id).Distinct().Count() > 1)
+            .Select(group => group.Key)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var tabs = _modelChoices
+            .Select(choice => new ModelTabItem(
+                choice,
+                IsSameChoice(choice, preferred),
+                duplicatedModels.Contains(choice.Model)
+                    ? $"{choice.Provider.Name} · {choice.Model}"
+                    : choice.Model,
+                BuildModelTabToolTip(choice)))
+            .ToList();
+
+        ModelTabStrip.ItemsSource = null;
+        ModelTabStrip.ItemsSource = tabs;
+        ModelTabScroll.Visibility = tabs.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        UpdateAttachmentTargetText();
+
+        // 模型集合变了（切换 tab、或从设置回来）：对比栏的有效性与标签都要跟着刷新。
+        ApplyCompareMode(_config.CompareMode, save: false);
+    }
+
+    private static bool IsSameChoice(ModelChoice left, ModelChoice? right)
+    {
+        return right is not null &&
+               left.Provider.Id == right.Provider.Id &&
+               left.Model.Equals(right.Model, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // tab 悬停提示：提供商 / 模型 + 能力标签（图片、推理、是否始终思考、上下文长度）。
+    private static string BuildModelTabToolTip(ModelChoice choice)
+    {
+        var capability = ModelCapabilities.Infer(choice.Model);
+        var parts = new List<string> { $"{choice.Provider.Name} / {choice.Model}" };
+
+        if (capability.SupportsVision)
+        {
+            parts.Add("支持图片");
+        }
+
+        if (capability.SupportsReasoning)
+        {
+            parts.Add(capability.CanDisableReasoning == false ? "推理（始终思考）" : "支持推理");
+        }
+
+        if (capability.ContextTokens is { } tokens and > 0)
+        {
+            parts.Add($"上下文 {tokens / 1000}K");
+        }
+
+        return string.Join(" · ", parts);
+    }
+
+    private sealed class ModelTabItem
+    {
+        public ModelTabItem(ModelChoice choice, bool isActive, string label, string toolTip)
+        {
+            Choice = choice;
+            IsActive = isActive;
+            Label = label;
+            ToolTip = toolTip;
+        }
+
+        public ModelChoice Choice { get; }
+
+        public string Label { get; }
+
+        public string ToolTip { get; }
+
+        public bool IsActive { get; }
+    }
+
+    // 仅供 CI 截图：把面板切到「对比模式」并填两段示例回答。
+    // 纯本地渲染、不发任何请求，用来核对左右分栏的布局。
+    public void ShowComparePreview()
+    {
+        ApplyCompareMode(true, save: false);
+
+        ResponsePanel.Visibility = Visibility.Visible;
+        FunctionList.Visibility = Visibility.Collapsed;
+        ResponseModeText.Text = "回答 · 双模型对比";
+        ResponseMetaText.Text = "1.8 秒 · Enter 追问 · ← 返回";
+
+        PrimaryModelText.Text = "OpenAI · gpt-4.1-mini";
+        PrimaryMetaText.Text = "完成 · 1.8 秒";
+        CompareModelText.Text = "DeepSeek · deepseek-flash";
+        CompareMetaText.Text = "完成 · 2.1 秒";
+
+        SetOutputMarkdown(
+            """
+            ## 要点
+
+            左栏示例：**先给结论，再补一句理由**。
+
+            - 对比模式下两栏各自流式渲染
+            - 检索只做一次，两边看到同样的资料
+
+            行内公式 $E = mc^2$ 也能正常渲染。
+            """,
+            null);
+
+        SetCompareMarkdown(
+            """
+            ## 要点
+
+            右栏示例：同一个问题，另一个模型的表述。
+
+            - 用语更直白一些
+            - 结论顺序略有不同
+
+            行内公式 $E = mc^2$ 同样正常。
+            """,
+            null);
+    }
+
+    // ── 双模型对比 ────────────────────────────────────────────────
+
+    private void CompareModeButton_Toggled(object sender, RoutedEventArgs e)
+    {
+        ApplyCompareMode(CompareModeButton.IsChecked == true, save: true);
+    }
+
+    private void CycleCompareModelButton_Click(object sender, RoutedEventArgs e)
+    {
+        var candidates = CompareCandidates();
+        if (candidates.Count == 0)
+        {
+            return;
+        }
+
+        var index = candidates.FindIndex(choice => IsSameChoice(choice, _compareChoice));
+        _compareChoice = candidates[(index + 1) % candidates.Count];
+
+        _config.CompareProviderId = _compareChoice.Provider.Id;
+        _config.CompareModel = _compareChoice.Model;
+        RefreshCompareLabels();
+        SaveConfigInBackground();
+    }
+
+    private void ApplyCompareMode(bool enabled, bool save)
+    {
+        if (_applyingCompareMode)
+        {
+            return;
+        }
+
+        _applyingCompareMode = true;
         try
         {
-            _modelChoices = _config.Providers
-                .SelectMany(provider => provider.Models
-                    .Where(model => !string.IsNullOrWhiteSpace(model))
-                    .Select(model => new ModelChoice(provider, model)))
-                .ToList();
+            // 只有一个已启用模型时无从对比，直接拒绝并说明原因。
+            var available = CompareCandidates().Count > 0;
+            _compareMode = enabled && available;
 
-            ModelComboBox.ItemsSource = null;
-            ModelComboBox.ItemsSource = _modelChoices;
+            if (enabled && !available)
+            {
+                StatusText.Text = "需要在设置里启用至少两个模型才能对比";
+            }
 
-            var preferred = _modelChoices.FirstOrDefault(choice =>
-                                choice.Provider.Id == _config.SelectedProviderId &&
-                                choice.Model.Equals(
-                                    choice.Provider.SelectedModel,
-                                    StringComparison.OrdinalIgnoreCase))
-                            ?? _modelChoices.FirstOrDefault();
+            CompareModeButton.IsChecked = _compareMode;
+            ComparePane.Visibility = _compareMode ? Visibility.Visible : Visibility.Collapsed;
+            CompareSplitterColumn.Width = _compareMode ? new GridLength(10) : new GridLength(0);
+            CompareColumn.Width = _compareMode
+                ? new GridLength(1, GridUnitType.Star)
+                : new GridLength(0);
+            PrimaryModelText.Visibility = _compareMode ? Visibility.Visible : Visibility.Collapsed;
+            PrimaryMetaText.Visibility = _compareMode ? Visibility.Visible : Visibility.Collapsed;
 
-            _currentProvider = preferred?.Provider ?? _config.Providers.FirstOrDefault();
-            ModelComboBox.SelectedItem = preferred;
-            ModelComboBox.Text = preferred?.DisplayName ?? string.Empty;
-            ModelComboBox.ToolTip = preferred?.DisplayName ?? "请先配置模型";
-            UpdateAttachmentTargetText();
+            // 对比模式下两栏各自显示耗时，共享的那行元信息就藏起来，避免和两栏打架。
+            ResponseMetaText.Visibility = _compareMode ? Visibility.Collapsed : Visibility.Visible;
+
+            if (_compareMode)
+            {
+                RefreshCompareLabels();
+                PrimaryModelText.Text = _currentProvider is null
+                    ? string.Empty
+                    : $"{_currentProvider.Name} · {_currentProvider.SelectedModel}";
+            }
+
+            if (save)
+            {
+                _config.CompareMode = _compareMode;
+                SaveConfigInBackground();
+            }
         }
         finally
         {
-            _isRefreshingModels = false;
+            _applyingCompareMode = false;
         }
+    }
+
+    // 右栏能选的模型：已启用且不等于左栏当前模型。
+    private List<ModelChoice> CompareCandidates()
+    {
+        var primary = CurrentPrimaryChoice();
+        return _modelChoices.Where(choice => !IsSameChoice(choice, primary)).ToList();
+    }
+
+    private ModelChoice? CurrentPrimaryChoice()
+    {
+        return _modelChoices.FirstOrDefault(choice =>
+                   _currentProvider is not null &&
+                   choice.Provider.Id == _currentProvider.Id &&
+                   choice.Model.Equals(_currentProvider.SelectedModel, StringComparison.OrdinalIgnoreCase))
+               ?? _modelChoices.FirstOrDefault();
+    }
+
+    private void RefreshCompareLabels()
+    {
+        var candidates = CompareCandidates();
+        if (candidates.Count == 0)
+        {
+            _compareChoice = null;
+            CompareModelText.Text = "需要在设置里启用第二个模型";
+            CompareModelText.ToolTip = null;
+            CycleCompareModelButton.IsEnabled = false;
+            return;
+        }
+
+        var stored = candidates.FirstOrDefault(choice =>
+            choice.Provider.Id == _config.CompareProviderId &&
+            choice.Model.Equals(_config.CompareModel, StringComparison.OrdinalIgnoreCase));
+
+        _compareChoice = stored ?? candidates[0];
+        CompareModelText.Text = $"{_compareChoice.Provider.Name} · {_compareChoice.Model}";
+        CompareModelText.ToolTip = BuildModelTabToolTip(_compareChoice);
+        CycleCompareModelButton.IsEnabled = candidates.Count > 1;
     }
 
     private void ApplyModelChoice(ModelChoice choice)
@@ -1003,8 +1875,12 @@ public partial class MainWindow : Window
         _currentProvider = choice.Provider;
         choice.Provider.SelectedModel = choice.Model;
         _config.SelectedProviderId = choice.Provider.Id;
+
+        // 重建 tab 列表以更新「当前选中」高亮。
+        RefreshModelChoices();
+
         UpdateAttachmentTargetText();
-        _ = _configService.SaveAsync(_config);
+        SaveConfigInBackground();
     }
 
     private void SettingsButton_Click(object sender, RoutedEventArgs e)
@@ -1014,12 +1890,18 @@ public partial class MainWindow : Window
 
     private async void OpenSettings()
     {
-        CommitModelSelection();
         _suppressDeactivateHide = true;
 
         try
         {
-            var settings = new SettingsWindow(_configService, _config, _aiService)
+            // 传副本：设置窗口直接写传入对象，传本体的话点「取消」也会污染正在使用的配置。
+            // 保存成功后由 LoadConfigurationAsync 从磁盘重新读回。
+            var settings = new SettingsWindow(
+                _configService,
+                _config.Clone(),
+                _aiService,
+                _searchService,
+                _modelCatalogService)
             {
                 Owner = this
             };
@@ -1063,17 +1945,18 @@ public partial class MainWindow : Window
                                     ?? _functions.FirstOrDefault();
                 ShowWorkflowList();
                 PromptBox.Focus();
+
+                // ShowWorkflowList 会清空上下文，所以话题恢复必须放在它之后。
+                if (!string.IsNullOrWhiteSpace(entry.TopicId))
+                {
+                    await RestoreTopicContextAsync(entry.TopicId, entry.Prompt);
+                }
             }
         }
         finally
         {
             _suppressDeactivateHide = false;
         }
-    }
-
-    private void HideButton_Click(object sender, RoutedEventArgs e)
-    {
-        Hide();
     }
 
     private void BackButton_Click(object sender, RoutedEventArgs e)
@@ -1117,8 +2000,22 @@ public partial class MainWindow : Window
         PromptRowDefinition.Height = GridLength.Auto;
         ResponsePanel.Visibility = Visibility.Collapsed;
         FunctionList.Visibility = Visibility.Visible;
+        SelectFirstFunction();
+        RefreshSourceStrip();
         ClearPendingAttachments();
         StatusText.Text = "↑ ↓ 选择功能，Enter 执行";
+    }
+
+    // 每次唤起都把功能列表重置回第一项，避免沿用上次用过的功能被 Enter 误执行。
+    private void SelectFirstFunction()
+    {
+        if (FunctionList.Items.Count == 0)
+        {
+            return;
+        }
+
+        FunctionList.SelectedIndex = 0;
+        FunctionList.ScrollIntoView(FunctionList.SelectedItem);
     }
 
     private void RefreshFunctions()
@@ -1133,6 +2030,7 @@ public partial class MainWindow : Window
         FunctionList.SelectedItem = _functions.FirstOrDefault(
                                         function => function.Id == selectedId)
                                     ?? _functions.FirstOrDefault();
+        RefreshSourceStrip();
     }
 
     private void SetResponsePromptDisplay(string prompt, int imageCount)
@@ -1215,23 +2113,18 @@ public partial class MainWindow : Window
         return (cleaned.Length > 40 ? cleaned[..40] : cleaned) + ".md";
     }
 
-    private async void PinButton_Click(object sender, RoutedEventArgs e)
+    // 1A：整行单击直接执行。此前行尾的 ▶ 只是装饰 TextBlock，点行只选中、不执行，
+    // 视觉承诺和实际行为对不上；现在整行就是执行入口，▶ 改为悬停时淡入提示。
+    private void FunctionItem_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
-        _config.KeepWindowOnTop = !_config.KeepWindowOnTop;
-        Topmost = _config.KeepWindowOnTop;
-        UpdatePinButton();
-        await _configService.SaveAsync(_config);
-    }
+        if (sender is not ListBoxItem item || item.DataContext is not FunctionOption)
+        {
+            return;
+        }
 
-    private void ExitButton_Click(object sender, RoutedEventArgs e)
-    {
-        RequestExit();
-    }
-
-    private void UpdatePinButton()
-    {
-        PinGlyph.Text = _config.KeepWindowOnTop ? "\uE77A" : "\uE77B";
-        PinButton.ToolTip = _config.KeepWindowOnTop ? "取消窗口置顶" : "固定窗口置顶";
+        e.Handled = true;
+        FunctionList.SelectedItem = item.DataContext;
+        SafeTask.Run(() => ExecuteSelectedAsync(), "执行请求", message => StatusText.Text = message);
     }
 
     private void MainWindow_Closing(object? sender, CancelEventArgs e)

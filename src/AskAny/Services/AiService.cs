@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Net;
 using System.Net.Http.Headers;
 using AskAny.Models;
 
@@ -5,6 +7,12 @@ namespace AskAny.Services;
 
 public sealed class AiService
 {
+    // HttpClient 自身的 Timeout 会覆盖整个响应读取过程，流式长答案会被它掐断，
+    // 因此 App 把 Timeout 设为无限，改由这里按请求类型分别控制。
+    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(120);
+    private static readonly TimeSpan StreamingHeaderTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan StreamingBodyTimeout = TimeSpan.FromMinutes(10);
+
     private readonly HttpClient _httpClient;
 
     public AiService(HttpClient httpClient)
@@ -22,43 +30,20 @@ public sealed class AiService
         IReadOnlyList<ConversationTurn>? conversation = null,
         CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(prompt))
-        {
-            throw new InvalidOperationException("请先输入问题。");
-        }
+        Validate(function, prompt, provider);
 
-        if (string.IsNullOrWhiteSpace(provider.SelectedModel))
-        {
-            throw new InvalidOperationException("请先在窗口底部选择模型。");
-        }
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(RequestTimeout);
 
-        var systemPrompt = BuildSystemPrompt(function, search);
-        var endpoint = BuildEndpoint(provider.BaseUri, provider.Protocol);
-        var requestBody = BuildRequestBody(
-            function,
-            prompt,
-            provider,
-            systemPrompt,
-            images,
-            conversation);
+        using var request = BuildRequest(
+            function, prompt, provider, apiKey, search, images, conversation, stream: false);
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
-        if (!string.IsNullOrWhiteSpace(apiKey))
-        {
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey.Trim());
-        }
-
-        request.Content = new StringContent(
-            JsonSerializer.Serialize(requestBody, JsonDefaults.Compact),
-            Encoding.UTF8,
-            "application/json");
-
-        using var response = await _httpClient.SendAsync(request, cancellationToken);
-        var payload = await response.Content.ReadAsStringAsync(cancellationToken);
+        using var response = await _httpClient.SendAsync(request, timeout.Token);
+        var payload = await response.Content.ReadAsStringAsync(timeout.Token);
 
         if (!response.IsSuccessStatusCode)
         {
-            throw new InvalidOperationException($"模型请求失败（{(int)response.StatusCode}）：{Shorten(payload)}");
+            throw new InvalidOperationException(HttpFailure.Describe(response.StatusCode, payload));
         }
 
         return provider.Protocol switch
@@ -66,6 +51,97 @@ public sealed class AiService
             ApiProtocol.Responses => ParseResponses(payload),
             _ => ParseChatCompletions(payload)
         };
+    }
+
+    // 流式请求。onDelta(内容增量, 推理增量) 会被频繁调用（每收到一个分片一次），
+    // 调用方应自行做节流渲染。失败时直接抛异常，由调用方决定是否回退到非流式。
+    public async Task<AiResult> ExecuteStreamingAsync(
+        FunctionOption function,
+        string prompt,
+        ProviderConfig provider,
+        string apiKey,
+        SearchPacket? search,
+        IReadOnlyList<ImageAttachment>? images,
+        IReadOnlyList<ConversationTurn>? conversation,
+        Action<string, string> onDelta,
+        CancellationToken cancellationToken = default)
+    {
+        Validate(function, prompt, provider);
+
+        using var headerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        headerTimeout.CancelAfter(StreamingHeaderTimeout);
+
+        using var request = BuildRequest(
+            function, prompt, provider, apiKey, search, images, conversation, stream: true);
+
+        using var response = await _httpClient.SendAsync(
+            request,
+            HttpCompletionOption.ResponseHeadersRead,
+            headerTimeout.Token);
+
+        if (!response.IsSuccessStatusCode)
+        {
+            var errorPayload = await response.Content.ReadAsStringAsync(cancellationToken);
+            throw new InvalidOperationException(HttpFailure.Describe(response.StatusCode, errorPayload));
+        }
+
+        using var bodyTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        bodyTimeout.CancelAfter(StreamingBodyTimeout);
+
+        await using var stream = await response.Content.ReadAsStreamAsync(bodyTimeout.Token);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+
+        var content = new StringBuilder();
+        var reasoning = new StringBuilder();
+
+        while (!reader.EndOfStream)
+        {
+            var line = await reader.ReadLineAsync(bodyTimeout.Token);
+            if (line is null)
+            {
+                break;
+            }
+
+            // 只处理 data: 行：心跳注释（": keep-alive"）与 event: 行直接跳过。
+            if (!line.StartsWith("data:", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var payload = line[5..].Trim();
+            if (payload.Length == 0)
+            {
+                continue;
+            }
+
+            if (payload.Equals("[DONE]", StringComparison.Ordinal))
+            {
+                break;
+            }
+
+            var (deltaContent, deltaReasoning) = ParseStreamChunk(provider.Protocol, payload);
+
+            if (!string.IsNullOrEmpty(deltaContent))
+            {
+                content.Append(deltaContent);
+                onDelta(deltaContent, string.Empty);
+            }
+
+            if (!string.IsNullOrEmpty(deltaReasoning))
+            {
+                reasoning.Append(deltaReasoning);
+                onDelta(string.Empty, deltaReasoning);
+            }
+        }
+
+        if (content.Length == 0 && reasoning.Length == 0)
+        {
+            throw new InvalidOperationException("流式响应没有返回任何内容。");
+        }
+
+        return new AiResult(
+            content.Length == 0 ? "模型没有返回文本内容。" : content.ToString().Trim(),
+            reasoning.Length == 0 ? null : reasoning.ToString().Trim());
     }
 
     public async Task ValidateAsync(
@@ -84,13 +160,135 @@ public sealed class AiService
             cancellationToken);
     }
 
+    private static void Validate(FunctionOption function, string prompt, ProviderConfig provider)
+    {
+        if (string.IsNullOrWhiteSpace(prompt))
+        {
+            throw new InvalidOperationException("请先输入问题。");
+        }
+
+        if (string.IsNullOrWhiteSpace(provider.SelectedModel))
+        {
+            throw new InvalidOperationException("请先在窗口底部选择模型。");
+        }
+    }
+
+    private HttpRequestMessage BuildRequest(
+        FunctionOption function,
+        string prompt,
+        ProviderConfig provider,
+        string apiKey,
+        SearchPacket? search,
+        IReadOnlyList<ImageAttachment>? images,
+        IReadOnlyList<ConversationTurn>? conversation,
+        bool stream)
+    {
+        var systemPrompt = BuildSystemPrompt(function, search);
+        var endpoint = BuildEndpoint(provider.BaseUri, provider.Protocol);
+        var requestBody = BuildRequestBody(
+            function, prompt, provider, systemPrompt, images, conversation, stream);
+
+        var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
+        if (!string.IsNullOrWhiteSpace(apiKey))
+        {
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey.Trim());
+        }
+
+        request.Content = new StringContent(
+            JsonSerializer.Serialize(requestBody, JsonDefaults.Compact),
+            Encoding.UTF8,
+            "application/json");
+
+        return request;
+    }
+
+    private static (string? Content, string? Reasoning) ParseStreamChunk(
+        ApiProtocol protocol,
+        string json)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+
+            // 流中途的错误：Chat Completions 形如 {"error":{...}}，
+            // Responses 形如 {"type":"error",...} 或 response.failed。
+            if (root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object)
+            {
+                throw new InvalidOperationException(
+                    "流式响应中断：" + (ReadString(error, "message") ?? "未知错误"));
+            }
+
+            if (protocol == ApiProtocol.Responses)
+            {
+                var type = ReadString(root, "type");
+                if (type == "response.failed")
+                {
+                    throw new InvalidOperationException("流式响应失败：模型或服务端返回了失败事件。");
+                }
+
+                var delta = ReadString(root, "delta");
+                if (string.IsNullOrEmpty(type) || string.IsNullOrEmpty(delta))
+                {
+                    return (null, null);
+                }
+
+                if (type == "response.output_text.delta")
+                {
+                    return (delta, null);
+                }
+
+                // 推理分片的事件名在不同提供商之间不完全一致，
+                // 统一按「含 reasoning 且以 .delta 结尾」匹配。
+                if (type.Contains("reasoning", StringComparison.Ordinal) &&
+                    type.EndsWith(".delta", StringComparison.Ordinal))
+                {
+                    return (null, delta);
+                }
+
+                return (null, null);
+            }
+
+            if (!root.TryGetProperty("choices", out var choices) ||
+                choices.ValueKind != JsonValueKind.Array ||
+                choices.GetArrayLength() == 0)
+            {
+                return (null, null);
+            }
+
+            if (!choices[0].TryGetProperty("delta", out var chatDelta))
+            {
+                return (null, null);
+            }
+
+            // reasoning_content 是 DeepSeek 的字段名，部分兼容实现用 reasoning。
+            return (
+                ReadString(chatDelta, "content"),
+                ReadString(chatDelta, "reasoning_content") ?? ReadString(chatDelta, "reasoning"));
+        }
+        catch (JsonException)
+        {
+            // 无法解析的分片直接忽略，不要因此中断整条流。
+            return (null, null);
+        }
+    }
+
+    private static string? ReadString(JsonElement element, string propertyName)
+    {
+        return element.TryGetProperty(propertyName, out var value) &&
+               value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
+    }
+
     private static object BuildRequestBody(
         FunctionOption function,
         string prompt,
         ProviderConfig provider,
         string systemPrompt,
         IReadOnlyList<ImageAttachment>? images,
-        IReadOnlyList<ConversationTurn>? conversation)
+        IReadOnlyList<ConversationTurn>? conversation,
+        bool stream)
     {
         var isThinking = function.Mode == WorkflowMode.Think;
 
@@ -108,7 +306,9 @@ public sealed class AiService
                 input.Add(new Dictionary<string, object?>
                 {
                     ["role"] = turn.Role,
-                    ["content"] = BuildResponsesContent(turn.Content, turn.Images)
+                    // 历史轮次不再重复携带图片。图片是内联 base64，多轮追问会把同一张图
+                    // 反复按全量重发；图片只在该轮发送一次。
+                    ["content"] = turn.Content
                 });
             }
 
@@ -125,12 +325,22 @@ public sealed class AiService
                 ["input"] = input
             };
 
+            if (stream)
+            {
+                body["stream"] = true;
+            }
+
             if (!isThinking)
             {
-                body["reasoning"] = new Dictionary<string, object?>
+                // 「始终思考」的模型拒绝 effort=none（智谱 glm-5.3-flashx 会返回 1210），
+                // 对它们干脆不发这个字段，让服务端按默认行为走。
+                if (CanDisableReasoning(provider))
                 {
-                    ["effort"] = "none"
-                };
+                    body["reasoning"] = new Dictionary<string, object?>
+                    {
+                        ["effort"] = "none"
+                    };
+                }
             }
             else if (provider.SupportsReasoningControl)
             {
@@ -139,6 +349,7 @@ public sealed class AiService
                     ["effort"] = NormalizeReasoningEffort(provider.ReasoningEffort)
                 };
             }
+
             if (!isThinking)
             {
                 body["temperature"] = 0.6;
@@ -166,7 +377,8 @@ public sealed class AiService
             messages.Add(new Dictionary<string, object?>
             {
                 ["role"] = turn.Role,
-                ["content"] = BuildChatContent(turn.Content, turn.Images)
+                // 同上：历史轮次只带文本，图片仅在该轮发送。
+                ["content"] = turn.Content
             });
         }
 
@@ -182,10 +394,15 @@ public sealed class AiService
             ["messages"] = messages
         };
 
+        if (stream)
+        {
+            chatBody["stream"] = true;
+        }
+
         if (!isThinking)
         {
             chatBody["temperature"] = 0.6;
-            if (provider.SupportsReasoningControl)
+            if (provider.SupportsReasoningControl && CanDisableReasoning(provider))
             {
                 chatBody["reasoning_effort"] = "none";
             }
@@ -196,6 +413,12 @@ public sealed class AiService
         }
 
         return chatBody;
+    }
+
+    // 未知时按「可以关闭」处理，保持既有行为不变；只有能力表明确说不行才跳过。
+    private static bool CanDisableReasoning(ProviderConfig provider)
+    {
+        return ModelCapabilities.Infer(provider.SelectedModel).CanDisableReasoning is not false;
     }
 
     private static object BuildResponsesContent(
@@ -350,12 +573,6 @@ public sealed class AiService
                "\n请只把下列资料作为外部事实来源，并用 [1]、[2] 标注来源编号；若资料不足请明确说明。" +
                "\n\n检索主题：" + search.Query +
                "\n\n联网资料：\n" + string.Join("\n\n", sources);
-    }
-
-    private static string Shorten(string value)
-    {
-        var normalized = value.ReplaceLineEndings(" ").Trim();
-        return normalized.Length <= 320 ? normalized : normalized[..320] + "…";
     }
 
     private sealed record ChatMessage(
